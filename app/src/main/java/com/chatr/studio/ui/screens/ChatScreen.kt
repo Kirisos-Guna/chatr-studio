@@ -1,0 +1,1022 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.chatr.studio.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.chatr.studio.R
+import com.chatr.studio.data.ChatMessage
+import com.chatr.studio.data.ChatThread
+import com.chatr.studio.data.EnginePhase
+import com.chatr.studio.data.ModelCatalog
+import com.chatr.studio.data.UploadSpec
+import com.chatr.studio.ui.icons.ChatIcons
+import com.chatr.studio.ui.theme.ChatGptGreen
+import com.chatr.studio.ui.theme.LocalChatPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Calendar
+
+private sealed class DrawerItem {
+    data class Header(val title: String) : DrawerItem()
+    data class Thread(val thread: ChatThread) : DrawerItem()
+}
+
+@Composable
+fun ChatScreen(
+    vm: MainViewModel,
+    onOpenProxies: () -> Unit,
+    onOpenLiveWebView: () -> Unit
+) {
+    val palette = LocalChatPalette.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val threads by vm.threads.collectAsStateWithLifecycle()
+    val activeThreadId by vm.activeThreadId.collectAsStateWithLifecycle()
+    val messages by vm.messages.collectAsStateWithLifecycle()
+    val allMessages by vm.allMessages.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val quota by vm.quota.collectAsStateWithLifecycle()
+    val status by vm.status.collectAsStateWithLifecycle()
+
+    var composerText by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchVisible by remember { mutableStateOf(false) }
+
+    var showQuotaSheet by remember { mutableStateOf(false) }
+    var showOptionsSheet by remember { mutableStateOf(false) }
+    var showModelSheet by remember { mutableStateOf(false) }
+    var detailsMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var renameThread by remember { mutableStateOf<ChatThread?>(null) }
+    var viewerState by remember { mutableStateOf<Triple<List<String>, Int, Boolean>?>(null) }
+
+    val draftImages by vm.draftImages.collectAsStateWithLifecycle()
+    val draftImageError by vm.draftImageError.collectAsStateWithLifecycle()
+    val preparingImages by vm.preparingImages.collectAsStateWithLifecycle()
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(UploadSpec.MAX_REFERENCES)
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.addImagesFromUris(uris)
+    }
+
+    LaunchedEffect(Unit) {
+        vm.toasts.collect { msg ->
+            scope.launch {
+                snackbarHostState.showSnackbar(message = msg, withDismissAction = false, duration = SnackbarDuration.Short)
+            }
+        }
+    }
+
+    val activeAssistantForStop = messages.lastOrNull { it.role == "assistant" && it.isActive }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = palette.sidebarBg,
+                drawerContentColor = palette.textPrimary,
+                modifier = Modifier.width(304.dp)
+            ) {
+                DrawerContent(
+                    vm = vm,
+                    threads = threads,
+                    allMessages = allMessages,
+                    activeThreadId = activeThreadId,
+                    searchVisible = searchVisible,
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = { searchQuery = it },
+                    onToggleSearch = { searchVisible = !searchVisible; if (!searchVisible) searchQuery = "" },
+                    onCloseDrawer = { scope.launch { drawerState.close() } },
+                    onRenameThread = { renameThread = it },
+                    onOpenQuotaSheet = {
+                        scope.launch { drawerState.close() }
+                        showQuotaSheet = true
+                    },
+                    onOpenProxies = {
+                        scope.launch { drawerState.close() }
+                        onOpenProxies()
+                    },
+                    onOpenLiveWebView = {
+                        scope.launch { drawerState.close() }
+                        onOpenLiveWebView()
+                    }
+                )
+            }
+        }
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = palette.bg,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.bg)
+                        .statusBarsPadding()
+                        .height(58.dp)
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                        Icon(ChatIcons.Sidebar, contentDescription = "Open sidebar", tint = palette.textPrimary, modifier = Modifier.size(23.dp))
+                    }
+
+                    Spacer(Modifier.width(2.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showModelSheet = true }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = shortModelLabel(settings.model),
+                            color = palette.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(ChatIcons.ChevronDown, contentDescription = "Choose model", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                    }
+
+                    // Quota pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.composerBg)
+                            .clickable { showQuotaSheet = true }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(ChatGptGreen)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = when (val r = quota.remaining) {
+                                null -> "Ready"
+                                0 -> "Auto"
+                                else -> "$r left"
+                            },
+                            fontSize = 12.sp,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(Modifier.width(2.dp))
+
+                    IconButton(onClick = onOpenLiveWebView) {
+                        Icon(ChatIcons.Globe, contentDescription = "Open WebView", tint = palette.textPrimary, modifier = Modifier.size(21.dp))
+                    }
+                    IconButton(onClick = { vm.newChat() }) {
+                        Icon(ChatIcons.ComposeSquare, contentDescription = "New chat", tint = palette.textPrimary, modifier = Modifier.size(21.dp))
+                    }
+                }
+            },
+            bottomBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.bg)
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 12.dp)
+                        .padding(top = 4.dp, bottom = 6.dp)
+                ) {
+                    // Background session/limit handling is invisible — composer stays clean and still.
+                    Surface(
+                        color = palette.composerBg,
+                        shape = RoundedCornerShape(26.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        shadowElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)) {
+                            // Attached reference image previews (instant local thumbnails before sending)
+                            if (draftImages.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.padding(bottom = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    draftImages.forEach { item ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(78.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                        ) {
+                                            AsyncImage(
+                                                model = File(item.localPath),
+                                                contentDescription = "Attached reference",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(3.dp)
+                                                    .size(20.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xCC000000))
+                                                    .clickable { vm.removeDraftImage(item.id) },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(ChatIcons.Close, contentDescription = "Remove attached image", tint = Color.White, modifier = Modifier.size(13.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (preparingImages) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = ChatGptGreen)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Preparing image…", color = palette.textSecondary, fontSize = 11.5.sp)
+                                }
+                            }
+
+                            if (!draftImageError.isNullOrBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    Text(
+                                        text = draftImageError ?: "",
+                                        color = palette.danger,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        ChatIcons.Close,
+                                        contentDescription = "Dismiss image message",
+                                        tint = palette.textMuted,
+                                        modifier = Modifier.size(15.dp).clickable { vm.clearDraftImageError() }
+                                    )
+                                }
+                            }
+
+                            // Chip row
+                            Row(
+                                modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(bottom = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (draftImages.isNotEmpty()) {
+                                    ComposerChip(
+                                        label = "Edit image (${draftImages.size})",
+                                        active = true,
+                                        onClick = { showOptionsSheet = true }
+                                    )
+                                }
+                                ComposerChip(
+                                    label = settings.aspectRatio,
+                                    active = false,
+                                    onClick = { showOptionsSheet = true }
+                                )
+                                ComposerChip(
+                                    label = shortModelLabel(settings.model),
+                                    active = false,
+                                    onClick = { showModelSheet = true }
+                                )
+                                ComposerChip(
+                                    label = if (settings.memoryEnabled) "Memory on" else "Memory off",
+                                    icon = true,
+                                    active = settings.memoryEnabled,
+                                    onClick = { vm.updateSettings { it.copy(memoryEnabled = !it.memoryEnabled) } }
+                                )
+                                ComposerChip(
+                                    label = if (settings.autoOptimize) "Enhance" else "Raw prompt",
+                                    active = settings.autoOptimize,
+                                    onClick = { vm.updateSettings { it.copy(autoOptimize = !it.autoOptimize) } }
+                                )
+                            }
+
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                IconButton(
+                                    onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(ChatIcons.Plus, contentDescription = "Upload reference images", tint = palette.textPrimary, modifier = Modifier.size(22.dp))
+                                }
+                                Spacer(Modifier.width(4.dp))
+
+                                TextField(
+                                    value = composerText,
+                                    onValueChange = { composerText = it },
+                                    placeholder = {
+                                        Text("Describe an image…", fontSize = 15.sp)
+                                    },
+                                    maxLines = 6,
+                                    textStyle = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, color = palette.textPrimary),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = TextFieldDefaults.colors(
+                                        focusedContainerColor = Color.Transparent,
+                                        unfocusedContainerColor = Color.Transparent,
+                                        disabledContainerColor = Color.Transparent,
+                                        focusedIndicatorColor = Color.Transparent,
+                                        unfocusedIndicatorColor = Color.Transparent,
+                                        cursorColor = ChatGptGreen,
+                                        focusedPlaceholderColor = palette.textMuted,
+                                        unfocusedPlaceholderColor = palette.textMuted
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                )
+
+                                Spacer(Modifier.width(6.dp))
+
+                                if (composerText.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(bottom = 4.dp)
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.sendBg)
+                                            .clickable {
+                                                val text = composerText.trim()
+                                                composerText = ""
+                                                vm.sendPrompt(text)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(ChatIcons.ArrowUp, contentDescription = "Send", tint = palette.sendFg, modifier = Modifier.size(20.dp))
+                                    }
+                                } else if (activeAssistantForStop != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(bottom = 4.dp)
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.sendBg)
+                                            .clickable { vm.cancelMessage(activeAssistantForStop.id) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(ChatIcons.Stop, contentDescription = "Stop generating", tint = palette.sendFg, modifier = Modifier.size(15.dp))
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(bottom = 4.dp)
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.composerBg)
+                                            .background(palette.textMuted.copy(alpha = 0.28f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(ChatIcons.ArrowUp, contentDescription = "Send disabled", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Seamless generation · Smart Memory ${if (settings.memoryEnabled) "on" else "off"}",
+                        color = palette.textMuted,
+                        fontSize = 10.5.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showQuotaSheet = true }
+                            .padding(top = 5.dp)
+                    )
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (messages.isEmpty()) {
+                    EmptyChatState(
+                        onPickPrompt = { composerText = it }
+                    )
+                } else {
+                    val listState = rememberLazyListState()
+                    LaunchedEffect(messages.size, messages.lastOrNull()?.status) {
+                        if (messages.isNotEmpty()) {
+                            listState.animateScrollToItem(messages.lastIndex)
+                        }
+                    }
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp)
+                    ) {
+                        items(items = messages, key = { it.id }) { msg ->
+                            if (msg.role == "user") {
+                                UserBubble(
+                                    message = msg,
+                                    onOpenViewer = { imgs, idx -> viewerState = Triple(imgs, idx, true) }
+                                )
+                            } else {
+                                AssistantMessage(
+                                    message = msg,
+                                    onCancel = { vm.cancelMessage(msg.id) },
+                                    onRetry = { verbatim -> vm.retryMessage(msg.id, verbatim) },
+                                    onUsePrompt = { p -> composerText = p },
+                                    onSaveImage = { path ->
+                                        scope.launch {
+                                            val ok = vm.saveImageToGallery(path)
+                                            snackbarHostState.showSnackbar(if (ok) "Saved to Pictures/ChatrStudio" else "Could not save image")
+                                        }
+                                    },
+                                    onShareImage = { path -> vm.shareImage(path) },
+                                    onOpenViewer = { imgs, idx -> viewerState = Triple(imgs, idx, true) },
+                                    onOpenDetails = { detailsMessage = it },
+                                    onAttachAsReference = { paths ->
+                                        vm.attachLocalImagesAsReference(paths)
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Reference attached — describe your edit")
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showQuotaSheet) {
+        QuotaSessionSheet(
+            vm = vm,
+            onDismiss = { showQuotaSheet = false },
+            onOpenProxies = onOpenProxies,
+            onOpenLiveWebView = onOpenLiveWebView
+        )
+    }
+
+    if (showOptionsSheet) {
+        GenerationOptionsSheet(
+            settings = settings,
+            onDismiss = { showOptionsSheet = false },
+            onUpdate = { transform -> vm.updateSettings(transform) },
+            onUploadPhotos = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        )
+    }
+
+    if (showModelSheet) {
+        ModelPickerSheet(
+            settings = settings,
+            onDismiss = { showModelSheet = false },
+            onUpdate = { transform -> vm.updateSettings(transform) }
+        )
+    }
+
+    detailsMessage?.let { m ->
+        MessageDetailsSheet(
+            message = m,
+            onDismiss = { detailsMessage = null },
+            onUsePrompt = { composerText = it },
+            onRetry = { vm.retryMessage(m.id, verbatim = false) },
+            onSaveAllImages = { paths ->
+                scope.launch {
+                    var saved = 0
+                    paths.forEach { p -> if (vm.saveImageToGallery(p)) saved++ }
+                    snackbarHostState.showSnackbar("Saved $saved image(s) to Gallery")
+                }
+            }
+        )
+    }
+
+    renameThread?.let { t ->
+        RenameThreadDialog(
+            initialTitle = t.title,
+            onDismiss = { renameThread = null },
+            onConfirm = { newTitle -> vm.renameThread(t.id, newTitle) }
+        )
+    }
+
+    viewerState?.let { v ->
+        ImageViewerDialog(
+            images = v.first,
+            initialIndex = v.second,
+            onDismiss = { viewerState = null },
+            onSave = { path ->
+                scope.launch {
+                    val ok = vm.saveImageToGallery(path)
+                    snackbarHostState.showSnackbar(if (ok) "Saved to Gallery" else "Could not save image")
+                }
+            },
+            onShare = { path -> vm.shareImage(path) }
+        )
+    }
+}
+
+@Composable
+private fun ComposerChip(label: String, active: Boolean, onClick: () -> Unit, icon: Boolean = false) {
+    val palette = LocalChatPalette.current
+    Surface(
+        color = if (active) ChatGptGreen.copy(alpha = 0.13f) else Color.Transparent,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (active) ChatGptGreen.copy(alpha = 0.5f) else palette.border),
+        modifier = Modifier.clickable { onClick() }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+        ) {
+            if (icon) {
+                Icon(ChatIcons.Sparkles, contentDescription = null, tint = if (active) ChatGptGreen else palette.textSecondary, modifier = Modifier.size(12.dp))
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(label, fontSize = 11.5.sp, color = if (active) palette.textPrimary else palette.textSecondary)
+        }
+    }
+}
+
+@Composable
+private fun EmptyChatState(onPickPrompt: (String) -> Unit) {
+    val palette = LocalChatPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Spacer(Modifier.height(24.dp))
+        Icon(
+            painter = painterResource(R.drawable.ic_chat_logo),
+            contentDescription = null,
+            modifier = Modifier.size(44.dp),
+            tint = Color.Unspecified
+        )
+        Spacer(Modifier.height(18.dp))
+        Text(
+            text = "What should we create?",
+            color = palette.textPrimary,
+            fontSize = 25.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "ChatGPT-style interface · Qwen Uncensored backend on Chatr · Automatic quota refresh",
+            color = palette.textMuted,
+            fontSize = 12.5.sp,
+            textAlign = TextAlign.Center,
+            lineHeight = 18.sp,
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
+        Spacer(Modifier.height(28.dp))
+
+        val suggestions = listOf(
+            Triple("Cinematic portrait", "Neon-lit Tokyo alley at night, 35mm film", "Cinematic portrait of a mysterious traveler in a neon-lit Tokyo alley at night, rain reflections, 35mm film photography, shallow depth of field"),
+            Triple("Fantasy world", "Floating islands above clouds at golden hour", "Epic fantasy landscape of floating islands with waterfalls above a sea of clouds at golden hour, ultra detailed matte painting"),
+            Triple("Anime illustration", "Cozy rainy evening cafe in Kyoto", "Beautiful anime illustration of a cozy Kyoto street cafe in light rain at dusk, warm lantern glow, detailed background art"),
+            Triple("Product shot", "Matte black headphones, studio rim light", "Minimal luxury product photography of matte black wireless headphones on a stone pedestal, soft studio rim lighting, ultra sharp")
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            suggestions.chunked(2).forEach { pairRow ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    pairRow.forEach { (title, subtitle, fullPrompt) ->
+                        Surface(
+                            color = palette.bg,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(92.dp)
+                                .clickable { onPickPrompt(fullPrompt) }
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text(title, color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(4.dp))
+                                Text(subtitle, color = palette.textSecondary, fontSize = 11.5.sp, maxLines = 3, lineHeight = 15.sp)
+                            }
+                        }
+                    }
+                    repeat(2 - pairRow.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "Suggestions load into the prompt box — a free credit is only used when you press ↑.",
+            color = palette.textMuted,
+            fontSize = 11.sp,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun DrawerContent(
+    vm: MainViewModel,
+    threads: List<ChatThread>,
+    allMessages: List<ChatMessage>,
+    activeThreadId: String?,
+    searchVisible: Boolean,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleSearch: () -> Unit,
+    onCloseDrawer: () -> Unit,
+    onRenameThread: (ChatThread) -> Unit,
+    onOpenQuotaSheet: () -> Unit,
+    onOpenProxies: () -> Unit,
+    onOpenLiveWebView: () -> Unit
+) {
+    val palette = LocalChatPalette.current
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val status by vm.status.collectAsStateWithLifecycle()
+    val quota by vm.quota.collectAsStateWithLifecycle()
+    var menuThreadId by remember { mutableStateOf<String?>(null) }
+
+    val filtered = remember(threads, searchQuery, allMessages) {
+        if (searchQuery.isBlank()) threads
+        else threads.filter { t ->
+            t.title.contains(searchQuery, ignoreCase = true) ||
+                allMessages.any { m -> m.threadId == t.id && m.text.contains(searchQuery, ignoreCase = true) }
+        }
+    }
+
+    val drawerItems = remember(filtered) { buildDrawerItems(filtered) }
+
+    Column(modifier = Modifier.fillMaxHeight().statusBarsPadding()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 8.dp)
+        ) {
+            Icon(painter = painterResource(R.drawable.ic_chat_logo), contentDescription = null, modifier = Modifier.size(24.dp), tint = Color.Unspecified)
+            Spacer(Modifier.width(10.dp))
+            Text("Chatr Studio", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+        }
+
+        // Menu rows
+        DrawerMenuRow(icon = { Icon(ChatIcons.ComposeSquare, null, tint = palette.textPrimary, modifier = Modifier.size(20.dp)) }, label = "New chat") {
+            onCloseDrawer()
+            vm.newChat()
+        }
+        DrawerMenuRow(icon = { Icon(if (searchVisible) ChatIcons.Close else ChatIcons.Search, null, tint = palette.textPrimary, modifier = Modifier.size(20.dp)) }, label = if (searchVisible) "Close search" else "Search chats") {
+            onToggleSearch()
+        }
+
+        if (searchVisible) {
+            OutlinedSearchBox(searchQuery, onSearchQueryChange)
+        }
+
+        HorizontalDivider(color = palette.border, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+            if (drawerItems.isEmpty()) {
+                item {
+                    Text("No saved chats yet", color = palette.textMuted, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                }
+            }
+            items(items = drawerItems, key = { it::class.simpleName + "_" + (if (it is DrawerItem.Header) it.title else (it as DrawerItem.Thread).thread.id) }) { item ->
+                when (item) {
+                    is DrawerItem.Header -> Text(
+                        text = item.title,
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp)
+                    )
+                    is DrawerItem.Thread -> {
+                        val t = item.thread
+                        val selected = t.id == activeThreadId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) palette.surface else Color.Transparent)
+                                .clickable {
+                                    vm.selectThread(t.id)
+                                    onCloseDrawer()
+                                }
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = t.title,
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(vertical = 6.dp)
+                            )
+                            Box {
+                                IconButton(onClick = { menuThreadId = t.id }, modifier = Modifier.size(30.dp)) {
+                                    Icon(ChatIcons.MoreVertical, contentDescription = "Chat options", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = menuThreadId == t.id,
+                                    onDismissRequest = { menuThreadId = null },
+                                    containerColor = palette.surface
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Rename", color = palette.textPrimary) },
+                                        onClick = {
+                                            menuThreadId = null
+                                            onRenameThread(t)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete", color = palette.danger) },
+                                        onClick = {
+                                            menuThreadId = null
+                                            vm.deleteThread(t.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = palette.border, thickness = 1.dp)
+
+        DrawerMenuRow(
+            icon = { Icon(ChatIcons.Globe, null, tint = palette.textPrimary, modifier = Modifier.size(20.dp)) },
+            label = "Proxy Pool & Rotation",
+            trailing = {
+                Text(
+                    text = if (settings.proxies.isEmpty()) "Empty" else "${settings.proxies.size}",
+                    color = palette.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+            }
+        ) {
+            onOpenProxies()
+        }
+
+        DrawerMenuRow(
+            icon = { Icon(ChatIcons.Layers, null, tint = palette.textPrimary, modifier = Modifier.size(20.dp)) },
+            label = "Open Live WebView (site view)"
+        ) {
+            onOpenLiveWebView()
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Smart Prompt Memory", fontSize = 13.5.sp, color = palette.textPrimary)
+            }
+            Switch(
+                checked = settings.memoryEnabled,
+                onCheckedChange = { v -> vm.updateSettings { it.copy(memoryEnabled = v) } },
+                modifier = Modifier.padding(0.dp),
+                colors = SwitchDefaults.colors(checkedTrackColor = ChatGptGreen)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Auto-refresh on IP change", fontSize = 13.5.sp, color = palette.textPrimary)
+            }
+            Switch(
+                checked = settings.autoDetectIp,
+                onCheckedChange = { v -> vm.updateSettings { it.copy(autoDetectIp = v) } },
+                colors = SwitchDefaults.colors(checkedTrackColor = ChatGptGreen)
+            )
+        }
+
+        // Theme selector
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.bg)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            listOf("dark" to "Black", "light" to "Light", "system" to "Auto").forEach { (key, label) ->
+                val sel = settings.themeMode == key
+                Text(
+                    text = label,
+                    color = if (sel) palette.textPrimary else palette.textMuted,
+                    fontSize = 12.sp,
+                    fontWeight = if (sel) FontWeight.Medium else FontWeight.Normal,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (sel) palette.surface else Color.Transparent)
+                        .clickable { vm.updateSettings { it.copy(themeMode = key) } }
+                        .padding(vertical = 7.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenQuotaSheet() }
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .navigationBarsPadding(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (status.webViewReady) ChatGptGreen else palette.warning)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (status.webViewReady) "Backend live · Seamless auto-refresh" else "Backend connecting…",
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun OutlinedSearchBox(query: String, onQueryChange: (String) -> Unit) {
+    val palette = LocalChatPalette.current
+    Surface(
+        color = palette.bg,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+    ) {
+        TextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = { Text("Search chats…", fontSize = 13.sp) },
+            singleLine = true,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+                focusedTextColor = palette.textPrimary,
+                unfocusedTextColor = palette.textPrimary,
+                cursorColor = ChatGptGreen
+            ),
+            modifier = Modifier.fillMaxWidth().height(46.dp)
+        )
+    }
+}
+
+@Composable
+private fun DrawerMenuRow(
+    icon: @Composable () -> Unit,
+    label: String,
+    trailing: @Composable (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    val palette = LocalChatPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 20.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        icon()
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = palette.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
+        if (trailing != null) trailing()
+    }
+}
+
+private fun buildDrawerItems(threads: List<ChatThread>): List<DrawerItem> {
+    val out = mutableListOf<DrawerItem>()
+    val cal = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val todayStart = cal.timeInMillis
+    val yesterdayStart = todayStart - 86_400_000L
+    val weekStart = todayStart - 7 * 86_400_000L
+
+    var lastGroup = ""
+    for (t in threads) {
+        val group = when {
+            t.updatedAt >= todayStart -> "Today"
+            t.updatedAt >= yesterdayStart -> "Yesterday"
+            t.updatedAt >= weekStart -> "Previous 7 days"
+            else -> "Older"
+        }
+        if (group != lastGroup) {
+            out.add(DrawerItem.Header(group))
+            lastGroup = group
+        }
+        out.add(DrawerItem.Thread(t))
+    }
+    return out
+}
+
+private fun shortModelLabel(model: String): String = when (model) {
+    "qwen_2.1_nsfw" -> "Qwen Uncensored"
+    "chatrxl" -> "ChatrXL Uncensored"
+    else -> ModelCatalog.titleFor(model)
+}

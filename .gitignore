@@ -1,0 +1,25 @@
+# Gradle / build outputs
+.gradle/
+build/
+app/build/
+dist/
+.kotlin/
+
+# IDE / local config
+.idea/
+*.iml
+local.properties
+.DS_Store
+
+# Native / capture leftovers
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Raw working screenshots (curated screenshots live in docs/screenshots)
+/screenshots/
+
+# Signing secrets
+*.keystore
+*.jks
+keystore.properties
