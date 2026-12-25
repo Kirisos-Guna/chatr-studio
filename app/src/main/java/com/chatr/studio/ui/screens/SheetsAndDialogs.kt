@@ -6,6 +6,8 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +50,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +59,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
@@ -692,6 +697,10 @@ fun ImageViewerDialog(
     onShare: (String) -> Unit
 ) {
     val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (images.size - 1).coerceAtLeast(0))) { images.size }
+    // Per-page zoom state resets cleanly when swiping to another image (once back at 1x).
+    val zoomStates = remember(images.size) { mutableMapOf<Int, ZoomState>() }
+    val currentZoomState = zoomStates.getOrPut(pagerState.currentPage) { ZoomState() }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -700,16 +709,22 @@ fun ImageViewerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .clickable(enabled = false) {}
         ) {
-            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = currentZoomState.scale <= 1.02f,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
                 val item = images.getOrNull(page) ?: return@HorizontalPager
                 val model: Any = if (item.startsWith("/")) File(item) else item
-                AsyncImage(
+                val pageZoom = zoomStates.getOrPut(page) { ZoomState() }
+                ZoomableImage(
                     model = model,
                     contentDescription = "Generated image",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(vertical = 48.dp)
+                    zoomState = pageZoom,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(vertical = 64.dp)
                 )
             }
 
@@ -717,6 +732,7 @@ fun ImageViewerDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
+                    .background(Color(0x99000000))
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -729,23 +745,53 @@ fun ImageViewerDialog(
                 }
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(20.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(Color(0xCC222222))
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(bottom = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                val current = images.getOrNull(pagerState.currentPage) ?: return@Row
-                IconButton(onClick = { if (current.startsWith("/")) onSave(current) }) {
-                    Icon(ChatIcons.Download, contentDescription = "Save to Gallery", tint = Color.White)
-                }
-                Spacer(Modifier.width(12.dp))
-                IconButton(onClick = { if (current.startsWith("/")) onShare(current) }) {
-                    Icon(ChatIcons.Export, contentDescription = "Share", tint = Color.White)
+                Text("Pinch to zoom · Double-tap to zoom in/out", color = Color(0xB3FFFFFF), fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(Color(0xD9222222))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val current = images.getOrNull(pagerState.currentPage) ?: return@Column
+
+                    IconButton(onClick = {
+                        currentZoomState.zoomBy(1f / 1.5f)
+                    }, modifier = Modifier.size(40.dp)) {
+                        Text("−", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${(currentZoomState.scale * 100).toInt()}%",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable {
+                            currentZoomState.reset()
+                        }.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = {
+                        currentZoomState.zoomBy(1.5f)
+                    }, modifier = Modifier.size(40.dp)) {
+                        Text("+", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+                    IconButton(onClick = { if (current.startsWith("/")) onSave(current) }) {
+                        Icon(ChatIcons.Download, contentDescription = "Save to Gallery", tint = Color.White)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = { if (current.startsWith("/")) onShare(current) }) {
+                        Icon(ChatIcons.Export, contentDescription = "Share", tint = Color.White)
+                    }
                 }
             }
         }

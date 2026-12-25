@@ -456,10 +456,10 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
                 val startReply = backend.startGeneration(
                     jobId = messageId,
                     prompt = m.sentPrompt,
-                    aspectRatio = m.aspectRatio,
+                    aspectRatio = if (effMode == "image_edit") "auto" else m.aspectRatio,
                     resolution = m.resolution,
                     model = m.model,
-                    autoOptimize = m.autoOptimize,
+                    autoOptimize = if (effMode == "image_edit") false else m.autoOptimize,
                     mode = effMode,
                     imageUrls = sessionRefs.map { it.url },
                     referenceSourceIds = sessionRefs.map { it.sourceId }
@@ -757,12 +757,32 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             repo.touchThread(tid, now, titleIfDefault = newTitle)
         }
 
-        val refPaths = _draftImages.value.map { it.localPath }
+        val explicitRefs = _draftImages.value.map { it.localPath }
+        val s = _settings.value
+        val priorMsgs = repo.getMessagesForThreadSync(tid)
+        val lastCompletedImg = priorMsgs
+            .filter { it.role == "assistant" && it.status == MsgStatus.COMPLETED && it.localPaths.isNotEmpty() }
+            .maxByOrNull { it.createdAt }
+            ?.localPaths?.firstOrNull()
+
+        // Edit consistency: after an edit/generation, follow-up change prompts automatically chain to
+        // the latest image in this thread (image_edit on last result) instead of starting a new txt2img scene.
+        val chainLastImage = explicitRefs.isEmpty() &&
+            s.memoryEnabled &&
+            lastCompletedImg != null &&
+            PromptMemory.isFollowUpEdit(prompt)
+
+        val refPaths = when {
+            explicitRefs.isNotEmpty() -> explicitRefs
+            chainLastImage && lastCompletedImg != null -> listOf(lastCompletedImg)
+            else -> emptyList()
+        }
         val genMode = if (refPaths.isNotEmpty()) "image_edit" else "txt2img"
+        val effAutoOptimize = if (genMode == "image_edit") false else s.autoOptimize
+
         _draftImages.value = emptyList()
         _draftImageError.value = null
 
-        val s = _settings.value
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
             threadId = tid,
@@ -772,7 +792,7 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             model = s.model,
             aspectRatio = s.aspectRatio,
             resolution = "1k",
-            autoOptimize = s.autoOptimize,
+            autoOptimize = effAutoOptimize,
             status = MsgStatus.COMPLETED,
             genMode = genMode,
             refImages = refPaths,
@@ -788,7 +808,7 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             model = s.model,
             aspectRatio = s.aspectRatio,
             resolution = "1k",
-            autoOptimize = s.autoOptimize,
+            autoOptimize = effAutoOptimize,
             status = MsgStatus.QUEUED,
             statusDetail = "",
             genMode = genMode,

@@ -85,6 +85,7 @@ import com.chatr.studio.data.ChatThread
 import com.chatr.studio.data.EnginePhase
 import com.chatr.studio.data.ModelCatalog
 import com.chatr.studio.data.UploadSpec
+import com.chatr.studio.data.PromptMemory
 import com.chatr.studio.ui.icons.ChatIcons
 import com.chatr.studio.ui.theme.ChatGptGreen
 import com.chatr.studio.ui.theme.LocalChatPalette
@@ -146,6 +147,14 @@ fun ChatScreen(
         }
     }
 
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val contextForUpdater = androidx.compose.ui.platform.LocalContext.current
+
+    LaunchedEffect(Unit) {
+        vm.checkUpdatesSilently()
+    }
+
     val activeAssistantForStop = messages.lastOrNull { it.role == "assistant" && it.isActive }
 
     ModalNavigationDrawer(
@@ -178,6 +187,11 @@ fun ChatScreen(
                     onOpenLiveWebView = {
                         scope.launch { drawerState.close() }
                         onOpenLiveWebView()
+                    },
+                    onOpenUpdateSheet = {
+                        scope.launch { drawerState.close() }
+                        vm.checkUpdatesManually()
+                        showUpdateSheet = true
                     }
                 )
             }
@@ -272,6 +286,18 @@ fun ChatScreen(
                         .padding(horizontal = 12.dp)
                         .padding(top = 4.dp, bottom = 6.dp)
                 ) {
+                    // Non-intrusive update banner (only when a newer release is found or downloading).
+                    if (updateState is com.chatr.studio.update.UpdateState.Available ||
+                        updateState is com.chatr.studio.update.UpdateState.Downloading ||
+                        updateState is com.chatr.studio.update.UpdateState.ReadyToInstall
+                    ) {
+                        UpdateBanner(
+                            state = updateState,
+                            onOpenDialog = { showUpdateSheet = true },
+                            onDismiss = { vm.dismissUpdateBanner() }
+                        )
+                    }
+
                     // Background session/limit handling is invisible — composer stays clean and still.
                     Surface(
                         color = palette.composerBg,
@@ -364,6 +390,25 @@ fun ChatScreen(
                                         active = true,
                                         onClick = { showOptionsSheet = true }
                                     )
+                                } else {
+                                    val lastCompletedImg = messages.lastOrNull {
+                                        it.role == "assistant" && it.status == com.chatr.studio.data.MsgStatus.COMPLETED && it.localPaths.isNotEmpty()
+                                    }?.localPaths?.firstOrNull()
+                                    val autoEditArmed = settings.memoryEnabled &&
+                                        lastCompletedImg != null &&
+                                        PromptMemory.isFollowUpEdit(composerText)
+                                    if (autoEditArmed) {
+                                        ComposerChip(
+                                            label = "Edit last image",
+                                            active = true,
+                                            icon = true,
+                                            onClick = {
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("Will edit your latest image for consistency (turn Memory off for a new scene)")
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                                 ComposerChip(
                                     label = settings.aspectRatio,
@@ -589,6 +634,26 @@ fun ChatScreen(
         )
     }
 
+    if (showUpdateSheet) {
+        UpdateSheet(
+            state = updateState,
+            currentVersion = com.chatr.studio.BuildConfig.VERSION_NAME,
+            canInstallDirectly = { vm.canInstallDirectly() },
+            onDismiss = {
+                showUpdateSheet = false
+                vm.dismissUpdateBanner()
+            },
+            onCheckAgain = { vm.checkUpdatesManually() },
+            onDownload = { info -> vm.startUpdateDownload(info) },
+            onInstall = { path -> vm.launchApkInstall(path) },
+            onOpenPermissionSettings = {
+                vm.unknownSourcesIntent()?.let { intent ->
+                    try { contextForUpdater.startActivity(intent) } catch (_: Exception) {}
+                }
+            }
+        )
+    }
+
     viewerState?.let { v ->
         ImageViewerDialog(
             images = v.first,
@@ -719,7 +784,8 @@ private fun DrawerContent(
     onRenameThread: (ChatThread) -> Unit,
     onOpenQuotaSheet: () -> Unit,
     onOpenProxies: () -> Unit,
-    onOpenLiveWebView: () -> Unit
+    onOpenLiveWebView: () -> Unit,
+    onOpenUpdateSheet: () -> Unit
 ) {
     val palette = LocalChatPalette.current
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -853,6 +919,21 @@ private fun DrawerContent(
             label = "Open Live WebView (site view)"
         ) {
             onOpenLiveWebView()
+        }
+
+        DrawerMenuRow(
+            icon = { Icon(ChatIcons.Refresh, null, tint = palette.textPrimary, modifier = Modifier.size(20.dp)) },
+            label = "Check for updates",
+            trailing = {
+                Text(
+                    text = "v${com.chatr.studio.BuildConfig.VERSION_NAME}",
+                    color = palette.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+            }
+        ) {
+            onOpenUpdateSheet()
         }
 
         Row(

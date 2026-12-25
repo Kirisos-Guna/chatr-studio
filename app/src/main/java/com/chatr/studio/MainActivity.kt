@@ -27,11 +27,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = applicationContext as ChatrApp
+        handleDebugIntent(intent)
         app.engine.attachToActivity(this)
         val engine = app.engine
 
         setContent {
-            val vm = remember { MainViewModel(engine) }
+            val vm = remember { MainViewModel(engine, app.updater) }
             val settings by vm.settings.collectAsStateWithLifecycle()
             var screen by appScreenState
 
@@ -62,6 +63,20 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        handleDebugIntent(intent)
+    }
+
+    private fun handleDebugIntent(intent: android.content.Intent?) {
+        if (intent == null || !com.chatr.studio.BuildConfig.DEBUG) return
+        if (intent.hasExtra("update_api_override")) {
+            val app = applicationContext as ChatrApp
+            app.updater.debugOverrideUrl = intent.getStringExtra("update_api_override")?.takeIf { it.isNotBlank() }
+            app.updater.resetToIdle()
         }
     }
 }

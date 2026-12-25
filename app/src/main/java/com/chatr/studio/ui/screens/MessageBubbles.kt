@@ -389,9 +389,22 @@ private fun ActionRow(
     val palette = LocalChatPalette.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (message.localPaths.isNotEmpty()) {
-            IconButton(onClick = onAttachAsReference, modifier = Modifier.size(34.dp)) {
-                Icon(ChatIcons.Layers, contentDescription = "Use as reference image", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+            Surface(
+                color = ChatGptGreen.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, ChatGptGreen.copy(alpha = 0.35f)),
+                modifier = Modifier.clickable { onAttachAsReference() }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Icon(ChatIcons.Layers, contentDescription = "Edit this image", tint = ChatGptGreen, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Edit", color = ChatGptGreen, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                }
             }
+            Spacer(Modifier.width(4.dp))
         }
         IconButton(onClick = onCopyPrompt, modifier = Modifier.size(34.dp)) {
             Icon(ChatIcons.Copy, contentDescription = "Copy prompt", tint = palette.textSecondary, modifier = Modifier.size(18.dp))

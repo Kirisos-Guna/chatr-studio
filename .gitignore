@@ -18,6 +18,7 @@ captures/
 
 # Raw working screenshots (curated screenshots live in docs/screenshots)
 /screenshots/
+/test_evidence/
 
 # Signing secrets
 *.keystore

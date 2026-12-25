@@ -11,8 +11,13 @@ android {
         applicationId = "com.chatr.studio"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Used by the in-app updater (GitHub Releases API).
+        buildConfigField("String", "GITHUB_REPO", "\"Kirisos-Guna/chatr-studio\"")
     }
 
     buildTypes {
@@ -72,4 +77,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:core:1.5.0")
 }

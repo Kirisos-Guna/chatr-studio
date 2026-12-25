@@ -9,12 +9,36 @@ import com.chatr.studio.data.DraftImageItem
 import com.chatr.studio.data.EngineStatus
 import com.chatr.studio.data.QuotaState
 import com.chatr.studio.engine.GenerationEngine
+import com.chatr.studio.update.AppUpdater
+import com.chatr.studio.update.UpdateInfo
+import com.chatr.studio.update.UpdateState
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 enum class AppScreen { CHAT, PROXIES, LIVE_WEBVIEW }
 
-class MainViewModel(private val engine: GenerationEngine) : ViewModel() {
+class MainViewModel(private val engine: GenerationEngine, val updater: AppUpdater) : ViewModel() {
+    val updateState: StateFlow<UpdateState> = updater.state
+
+    fun checkUpdatesSilently() {
+        viewModelScope.launch { updater.checkForUpdate(manual = false) }
+    }
+
+    fun checkUpdatesManually() {
+        viewModelScope.launch { updater.checkForUpdate(manual = true) }
+    }
+
+    fun startUpdateDownload(info: UpdateInfo) {
+        viewModelScope.launch { updater.downloadAndVerify(info) }
+    }
+
+    fun dismissUpdateBanner() = updater.dismissBanner()
+    fun resetUpdateState() = updater.resetToIdle()
+    fun launchApkInstall(path: String): Boolean = updater.launchInstall(path)
+    fun canInstallDirectly(): Boolean = updater.canInstallDirectly()
+    fun unknownSourcesIntent(): android.content.Intent? = updater.unknownSourcesSettingsIntent()
     val threads: StateFlow<List<ChatThread>> = engine.threads
     val activeThreadId: StateFlow<String?> = engine.activeThreadId
     val messages: StateFlow<List<ChatMessage>> = engine.activeThreadMessages

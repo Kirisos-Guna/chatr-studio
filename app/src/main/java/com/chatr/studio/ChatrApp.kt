@@ -2,12 +2,17 @@ package com.chatr.studio
 
 import android.app.Application
 import com.chatr.studio.engine.GenerationEngine
+import com.chatr.studio.update.AppUpdater
 import java.io.File
 
 class ChatrApp : Application() {
 
     val engine: GenerationEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         GenerationEngine(this)
+    }
+
+    val updater: AppUpdater by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppUpdater(this)
     }
 
     override fun onCreate() {

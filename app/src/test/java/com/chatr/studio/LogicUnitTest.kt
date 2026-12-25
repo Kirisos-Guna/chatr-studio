@@ -151,6 +151,31 @@ class LogicUnitTest {
     }
 
     @Test
+    fun `edit follow-up detection routes modifications to image chain and new scenes to txt2img`() {
+        val pm = com.chatr.studio.data.PromptMemory
+        assertTrue(pm.isFollowUpEdit("change the background location"))
+        assertTrue(pm.isFollowUpEdit("make the background green"))
+        assertTrue(pm.isFollowUpEdit("red dress"))
+        assertTrue(pm.isFollowUpEdit("blonde hair"))
+        assertTrue(pm.isFollowUpEdit("darker"))
+        assertFalse(pm.isFollowUpEdit("a cute orange cat sleeping on a sofa"))
+        assertFalse(pm.isFollowUpEdit("cinematic portrait of a traveler in neon rain"))
+        assertFalse(pm.isFollowUpEdit("epic fantasy landscape of floating islands above clouds"))
+        assertFalse(pm.isFollowUpEdit("futuristic cyberpunk skyline with flying cars"))
+        assertFalse(pm.isFollowUpEdit(""))
+    }
+
+    @Test
+    fun `version comparator compares semantic versions numerically`() {
+        val vc = com.chatr.studio.update.VersionComparator
+        assertTrue(vc.isNewer("v1.1.0", "1.0.0"))
+        assertTrue(vc.isNewer("1.10.0", "1.9.9"))
+        assertTrue(vc.isNewer("v1.0.1", "v1.0.0"))
+        assertFalse(vc.isNewer("1.0.0", "v1.0.0"))
+        assertFalse(vc.isNewer("1.0.0", "1.1.0"))
+    }
+
+    @Test
     fun `proxy parser handles all supported formats`() {
         val p1 = ProxyManager.parseProxyLine("192.168.1.10:8080")!!
         assertEquals("192.168.1.10", p1.host)
