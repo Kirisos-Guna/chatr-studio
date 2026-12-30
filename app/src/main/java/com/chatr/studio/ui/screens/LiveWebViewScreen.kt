@@ -47,10 +47,12 @@ fun LiveWebViewScreen(vm: MainViewModel, onBack: () -> Unit) {
     val palette = LocalChatPalette.current
     val scope = rememberCoroutineScope()
     val status by vm.status.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val duckMode = com.chatr.studio.data.ModelCatalog.isDuck(settings.model)
 
     var hostFrame by remember { mutableStateOf<FrameLayout?>(null) }
 
-    LaunchedEffect(hostFrame, status.webViewReady) {
+    LaunchedEffect(hostFrame, status.webViewReady, settings.model) {
         hostFrame?.let { frame -> vm.attachWebViewTo(frame) }
     }
 
@@ -79,7 +81,8 @@ fun LiveWebViewScreen(vm: MainViewModel, onBack: () -> Unit) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Live WebView Backend", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
                 Text(
-                    text = "thechatr.ai/playground · tab=image · model=qwen_2.1_nsfw",
+                    text = if (duckMode) "duck.ai · private chat · hidden WebView backend"
+                    else "thechatr.ai/playground · tab=image · model=qwen_2.1_nsfw",
                     fontSize = 11.sp,
                     color = palette.textMuted,
                     maxLines = 1,

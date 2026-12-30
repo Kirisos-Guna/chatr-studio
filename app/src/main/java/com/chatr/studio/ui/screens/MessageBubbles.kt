@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,6 +66,51 @@ fun UserBubble(
 
     Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End) {
+            if (message.attachments.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    message.attachments.forEach { att ->
+                        if (att.isImage) {
+                            Surface(
+                                color = palette.cardBg,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, palette.border)
+                            ) {
+                                AsyncImage(
+                                    model = File(att.localPath),
+                                    contentDescription = "Attached image ${att.name}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(88.dp)
+                                )
+                            }
+                        } else {
+                            Surface(
+                                color = palette.cardBg,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, palette.border)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(ChatIcons.Doc, contentDescription = null, tint = ChatGptGreen, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = att.name,
+                                        color = palette.textPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 170.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (message.refImages.isNotEmpty()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -103,7 +149,8 @@ fun UserBubble(
                 modifier = Modifier.padding(top = 3.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val meta = "${message.aspectRatio} · ${ModelCatalog.titleFor(message.model)}"
+                val meta = if (ModelCatalog.isDuck(message.model)) ModelCatalog.titleFor(message.model)
+                else "${message.aspectRatio} · ${ModelCatalog.titleFor(message.model)}"
                 Text(text = meta, color = palette.textMuted, fontSize = 10.sp)
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -136,6 +183,7 @@ fun AssistantMessage(
 ) {
     val palette = LocalChatPalette.current
     val context = LocalContext.current
+    val isDuck = ModelCatalog.isDuck(message.model)
 
     Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         // ChatGPT-style small avatar mark
@@ -165,41 +213,70 @@ fun AssistantMessage(
         Column(modifier = Modifier.weight(1f)) {
             when (message.status) {
                 MsgStatus.COMPLETED -> {
-                    CompletedImagesBlock(
-                        message = message,
-                        onOpenViewer = onOpenViewer,
-                        onSaveImage = onSaveImage,
-                        onShareImage = onShareImage
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    ActionRow(
-                        message = message,
-                        onAttachAsReference = {
-                            val sources = message.localPaths.ifEmpty { message.refImages }
-                            if (sources.isNotEmpty()) onAttachAsReference(sources)
-                        },
-                        onCopyPrompt = {
-                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            cm.setPrimaryClip(android.content.ClipData.newPlainText("prompt", message.sentPrompt.ifBlank { message.text }))
-                            Toast.makeText(context, "Prompt copied", Toast.LENGTH_SHORT).show()
-                        },
-                        onUsePrompt = { onUsePrompt(message.text) },
-                        onRetry = { onRetry(false) },
-                        onOpenDetails = { onOpenDetails(message) }
-                    )
+                    if (isDuck) {
+                        // Create Image tool result (generated image saved locally) renders like generated art.
+                        if (message.localPaths.isNotEmpty() || message.remoteUrls.isNotEmpty()) {
+                            CompletedImagesBlock(
+                                message = message,
+                                onOpenViewer = onOpenViewer,
+                                onSaveImage = onSaveImage,
+                                onShareImage = onShareImage
+                            )
+                            if (message.answer.isNotBlank()) Spacer(Modifier.height(6.dp))
+                        }
+                        if (message.answer.isNotBlank() || message.localPaths.isEmpty()) {
+                            DuckAnswerBlock(message)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        DuckActionRow(
+                            message = message,
+                            onCopyAnswer = {
+                                val replyText = message.answer.ifBlank { message.sentPrompt.ifBlank { message.text } }
+                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                cm.setPrimaryClip(android.content.ClipData.newPlainText("reply", replyText))
+                                Toast.makeText(context, "Reply copied", Toast.LENGTH_SHORT).show()
+                            },
+                            onUsePrompt = { onUsePrompt(message.text) },
+                            onRetry = { onRetry(false) },
+                            onOpenDetails = { onOpenDetails(message) }
+                        )
+                    } else {
+                        CompletedImagesBlock(
+                            message = message,
+                            onOpenViewer = onOpenViewer,
+                            onSaveImage = onSaveImage,
+                            onShareImage = onShareImage
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        ActionRow(
+                            message = message,
+                            onAttachAsReference = {
+                                val sources = message.localPaths.ifEmpty { message.refImages }
+                                if (sources.isNotEmpty()) onAttachAsReference(sources)
+                            },
+                            onCopyPrompt = {
+                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                cm.setPrimaryClip(android.content.ClipData.newPlainText("prompt", message.sentPrompt.ifBlank { message.text }))
+                                Toast.makeText(context, "Prompt copied", Toast.LENGTH_SHORT).show()
+                            },
+                            onUsePrompt = { onUsePrompt(message.text) },
+                            onRetry = { onRetry(false) },
+                            onOpenDetails = { onOpenDetails(message) }
+                        )
+                    }
                 }
 
                 MsgStatus.FAILED -> {
                     StatusCard(
                         accentColor = palette.danger,
-                        title = "Couldn't generate image",
+                        title = if (isDuck) "Couldn't finish the reply" else "Couldn't generate image",
                         body = message.statusDetail.ifBlank { "Unknown error" },
                         onClick = null
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PillButton(text = "Retry", onClick = { onRetry(false) }, primary = true)
-                        PillButton(text = "Retry raw prompt", onClick = { onRetry(true) }, primary = false)
+                        if (!isDuck) PillButton(text = "Retry raw prompt", onClick = { onRetry(true) }, primary = false)
                     }
                 }
 
@@ -207,7 +284,7 @@ fun AssistantMessage(
                     StatusCard(
                         accentColor = palette.textMuted,
                         title = "Stopped",
-                        body = message.statusDetail.ifBlank { "Generation cancelled." },
+                        body = message.statusDetail.ifBlank { if (isDuck) "Reply cancelled." else "Generation cancelled." },
                         onClick = null
                     )
                     Spacer(Modifier.height(8.dp))
@@ -220,7 +297,8 @@ fun AssistantMessage(
                 // ChatGPT-style generating block. Limit/proxy/session events are NEVER surfaced.
                 MsgStatus.SUBMITTING, MsgStatus.QUEUED, MsgStatus.GENERATING,
                 MsgStatus.RESETTING, MsgStatus.WAITING_IP -> {
-                    CalmGeneratingContent(message = message, onCancel = onCancel)
+                    if (isDuck) DuckStreamingContent(message = message, onCancel = onCancel)
+                    else CalmGeneratingContent(message = message, onCancel = onCancel)
                 }
             }
         }
@@ -309,6 +387,172 @@ private fun CalmGeneratingContent(message: ChatMessage, onCancel: () -> Unit) {
                 .clickable { onCancel() }
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         )
+    }
+}
+
+private val duckThinkingPhrases = listOf(
+    "Thinking…",
+    "Reading the question…",
+    "Writing…"
+)
+
+@Composable
+private fun DuckStreamingContent(message: ChatMessage, onCancel: () -> Unit) {
+    val palette = LocalChatPalette.current
+    var phraseIndex by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(2600)
+            phraseIndex = (phraseIndex + 1) % duckThinkingPhrases.size
+        }
+    }
+    val answer = message.answer
+    Column {
+        if (answer.isBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ChatGptGreen)
+                Spacer(Modifier.width(10.dp))
+                androidx.compose.animation.Crossfade(
+                    targetState = phraseIndex,
+                    label = "duckThinkingPhrase"
+                ) { idx ->
+                    Text(
+                        text = duckThinkingPhrases[idx],
+                        color = palette.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = ModelCatalog.titleFor(message.model),
+                color = palette.textMuted,
+                fontSize = 12.sp
+            )
+            // Reasoning mode: live reasoning scratchpad (role:"reasoning" stream) until the answer starts.
+            if (message.reasoning.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = message.reasoning.trim().takeLast(1200),
+                    color = palette.textMuted,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 10,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        } else {
+            Text(
+                text = answer,
+                color = palette.textPrimary,
+                style = TextStyle(fontSize = 16.sp, lineHeight = 24.sp)
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = ChatGptGreen)
+                Spacer(Modifier.width(8.dp))
+                Text("Duck.ai is typing…", color = palette.textMuted, fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Stop",
+            color = palette.textSecondary,
+            fontSize = 12.5.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onCancel() }
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun DuckAnswerBlock(message: ChatMessage) {
+    val palette = LocalChatPalette.current
+    val text = message.answer.trim()
+    var reasoningOpen by remember(message.id) { mutableStateOf(false) }
+    Column {
+        // Reasoning mode: collapsible scratchpad the model produced before the answer.
+        if (message.reasoning.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { reasoningOpen = !reasoningOpen }
+                    .padding(vertical = 3.dp, horizontal = 2.dp)
+            ) {
+                Icon(ChatIcons.Sparkles, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = if (reasoningOpen) "Hide reasoning" else "Show reasoning (${message.reasoning.trim().length} chars)",
+                    color = palette.textMuted,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.width(3.dp))
+                Icon(
+                    if (reasoningOpen) ChatIcons.ChevronDown else ChatIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            if (reasoningOpen) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = message.reasoning.trim(),
+                    color = palette.textSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.cardBg)
+                        .padding(10.dp)
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        if (text.isEmpty()) {
+            if (message.localPaths.isEmpty()) Text("(empty reply)", color = palette.textMuted, fontSize = 14.sp)
+        } else {
+            SelectionContainer {
+                Text(
+                    text = text,
+                    color = palette.textPrimary,
+                    style = TextStyle(fontSize = 16.sp, lineHeight = 24.sp)
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(text = ModelCatalog.titleFor(message.model), color = palette.textMuted, fontSize = 10.sp)
+    }
+}
+
+@Composable
+private fun DuckActionRow(
+    message: ChatMessage,
+    onCopyAnswer: () -> Unit,
+    onUsePrompt: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenDetails: () -> Unit
+) {
+    val palette = LocalChatPalette.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onCopyAnswer, modifier = Modifier.size(34.dp)) {
+            Icon(ChatIcons.Copy, contentDescription = "Copy reply", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+        }
+        IconButton(onClick = onUsePrompt, modifier = Modifier.size(34.dp)) {
+            Icon(ChatIcons.Edit, contentDescription = "Use prompt", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+        }
+        IconButton(onClick = onRetry, modifier = Modifier.size(34.dp)) {
+            Icon(ChatIcons.Refresh, contentDescription = "Regenerate", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+        }
+        IconButton(onClick = onOpenDetails, modifier = Modifier.size(34.dp)) {
+            Icon(ChatIcons.Info, contentDescription = "Details", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+        }
     }
 }
 

@@ -228,6 +228,50 @@ object ProxyManager {
         }
     }
 
+    /**
+     * Native Duck.ai route probe: GET /duckchat/v1/status through a candidate proxy.
+     * Duck.ai's own status endpoint is the availability oracle the site uses:
+     *  - HTTP 200 + statusV2 chat bit clear + no blocked fixed-cost window → this exit IP can chat now
+     *  - HTTP 429/418 or statusV2 chat bit set / blocked window → this exit IP is capped (ERR_USER_LIMIT)
+     * Consumes zero chat quota. `ok` means the status endpoint answered (even if capped), so the
+     * provisioner records the exhaustion window (resetAt) in the ledger.
+     */
+    suspend fun probeDuckQuota(
+        baseClient: OkHttpClient,
+        p: ProxyNode,
+        timeoutMs: Long = 4200
+    ): ProxyQuotaProbe = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        try {
+            val client = clientFor(baseClient, p, timeoutMs).newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs + 500, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+            val req = Request.Builder()
+                .url(DuckRuntime.statusUrl())
+                .header("User-Agent", UA_MOBILE_CHROME)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("x-vqd-accept", "1")
+                .header("Cache-Control", "no-store")
+                .header("Connection", "close")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val info = DuckProtocol.parseStatus(resp.code, body)
+                ProxyQuotaProbe(
+                    ok = true,
+                    remaining = if (info.available) 1 else 0,
+                    resetAt = info.resetAtMs,
+                    latencyMs = System.currentTimeMillis() - start
+                )
+            }
+        } catch (_: Exception) {
+            ProxyQuotaProbe(ok = false, latencyMs = System.currentTimeMillis() - start)
+        }
+    }
+
     const val UA_MOBILE_CHROME = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
     suspend fun downloadProxyList(baseClient: OkHttpClient, url: String): String = withContext(Dispatchers.IO) {

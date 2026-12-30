@@ -17,7 +17,13 @@ class SettingsStore(context: Context) {
             autoRotateProxy = prefs.getBoolean("auto_rotate_proxy", true),
             autoDetectIp = prefs.getBoolean("auto_detect_ip", true),
             preferProxyFirst = prefs.getBoolean("prefer_proxy_first", false),
-            proxies = loadProxies()
+            proxies = loadProxies(),
+            duckReasoning = prefs.getBoolean("duck_reasoning", false),
+            duckWebSearch = prefs.getBoolean("duck_web_search", false),
+            duckCreateImage = prefs.getBoolean("duck_create_image", false),
+            duckCustomTone = prefs.getString("duck_custom_tone", "Default") ?: "Default",
+            duckCustomLength = prefs.getString("duck_custom_length", "Default") ?: "Default",
+            duckCustomInstructions = prefs.getString("duck_custom_instructions", "") ?: ""
         )
     }
 
@@ -32,6 +38,12 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_detect_ip", settings.autoDetectIp)
             .putBoolean("prefer_proxy_first", settings.preferProxyFirst)
             .putString("proxies_json", proxiesToJson(settings.proxies))
+            .putBoolean("duck_reasoning", settings.duckReasoning)
+            .putBoolean("duck_web_search", settings.duckWebSearch)
+            .putBoolean("duck_create_image", settings.duckCreateImage)
+            .putString("duck_custom_tone", settings.duckCustomTone)
+            .putString("duck_custom_length", settings.duckCustomLength)
+            .putString("duck_custom_instructions", settings.duckCustomInstructions)
             .apply()
     }
 
@@ -50,6 +62,13 @@ class SettingsStore(context: Context) {
     fun loadProxyLedgerRaw(): String = prefs.getString("proxy_ledger", "") ?: ""
     fun saveProxyLedgerRaw(raw: String) {
         prefs.edit().putString("proxy_ledger", raw).apply()
+    }
+
+    // Separate ledger for the Duck.ai backend — Duck's quota is per-IP too, but verified against a
+    // different oracle (duck.ai /duckchat/v1/status), so exhaustion windows never mix with Chatr's.
+    fun loadDuckProxyLedgerRaw(): String = prefs.getString("duck_proxy_ledger", "") ?: ""
+    fun saveDuckProxyLedgerRaw(raw: String) {
+        prefs.edit().putString("duck_proxy_ledger", raw).apply()
     }
 
     private fun loadProxies(): List<ProxyNode> {

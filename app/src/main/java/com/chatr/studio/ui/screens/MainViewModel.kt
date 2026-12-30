@@ -7,6 +7,7 @@ import com.chatr.studio.data.ChatMessage
 import com.chatr.studio.data.ChatThread
 import com.chatr.studio.data.DraftImageItem
 import com.chatr.studio.data.EngineStatus
+import com.chatr.studio.data.MessageAttachment
 import com.chatr.studio.data.QuotaState
 import com.chatr.studio.engine.GenerationEngine
 import com.chatr.studio.update.AppUpdater
@@ -52,11 +53,17 @@ class MainViewModel(private val engine: GenerationEngine, val updater: AppUpdate
     val draftImages: StateFlow<List<DraftImageItem>> = engine.draftImages
     val draftImageError: StateFlow<String?> = engine.draftImageError
     val preparingImages: StateFlow<Boolean> = engine.preparingImages
+    val draftAttachments: StateFlow<List<MessageAttachment>> = engine.draftAttachments
+    val attachmentError: StateFlow<String?> = engine.attachmentError
+    val preparingAttachments: StateFlow<Boolean> = engine.preparingAttachments
 
     fun addImagesFromUris(uris: List<android.net.Uri>) = engine.addImagesFromUris(uris)
     fun removeDraftImage(id: String) = engine.removeDraftImage(id)
     fun clearDraftImageError() = engine.clearDraftImageError()
     fun attachLocalImagesAsReference(paths: List<String>) = engine.attachLocalImagesAsReference(paths)
+    fun addDuckAttachments(uris: List<android.net.Uri>) = engine.addDuckAttachments(uris)
+    fun removeDraftAttachment(id: String) = engine.removeDraftAttachment(id)
+    fun clearAttachmentError() = engine.clearAttachmentError()
 
     fun sendPrompt(text: String) = engine.sendPrompt(text)
     fun retryMessage(id: String, verbatim: Boolean = false) = engine.retryMessage(id, verbatim)

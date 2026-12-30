@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import com.chatr.studio.data.AppSettings
+import com.chatr.studio.data.AttachmentStore
 import com.chatr.studio.data.ChatMessage
 import com.chatr.studio.data.ChatRepository
 import com.chatr.studio.data.ChatThread
@@ -16,6 +17,7 @@ import com.chatr.studio.data.EngineStatus
 import com.chatr.studio.data.DraftImageItem
 import com.chatr.studio.data.ImagePreparer
 import com.chatr.studio.data.ImageStore
+import com.chatr.studio.data.MessageAttachment
 import com.chatr.studio.data.ModelCatalog
 import com.chatr.studio.data.MsgStatus
 import com.chatr.studio.data.PromptMemory
@@ -76,9 +78,25 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
     private val proxyLedger = ProxyLedger({ settingsStore.loadProxyLedgerRaw() }) { raw ->
         settingsStore.saveProxyLedgerRaw(raw)
     }
-    private val provisioner = ProxyProvisioner(baseHttp, proxyLedger) {
-        settingsStore.getOrCreateInstallId()
+    private val provisioner = ProxyProvisioner(
+        baseHttp = baseHttp,
+        ledger = proxyLedger,
+        installIdProvider = { settingsStore.getOrCreateInstallId() }
+    )
+
+    // Duck.ai backend (second provider): own ledger + provisioner because its quota oracle is
+    // duck.ai /duckchat/v1/status, not Chatr's signed creations endpoint.
+    private val duckProxyLedger = ProxyLedger({ settingsStore.loadDuckProxyLedgerRaw() }) { raw ->
+        settingsStore.saveDuckProxyLedgerRaw(raw)
     }
+    private val duckProvisioner = ProxyProvisioner(
+        baseHttp = baseHttp,
+        ledger = duckProxyLedger,
+        installIdProvider = { settingsStore.getOrCreateInstallId() },
+        quotaProbe = { c, p, t -> ProxyManager.probeDuckQuota(c, p, t) }
+    )
+    private val duckJobDeferreds = ConcurrentHashMap<String, CompletableDeferred<DuckOutcome>>()
+    private val duckStreamAnswer = ConcurrentHashMap<String, String>()
 
     private val sessionMutex = Mutex()
     private val internalResetInProgress = AtomicBoolean(false)
@@ -126,10 +144,32 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
     private val _preparingImages = MutableStateFlow(false)
     val preparingImages: StateFlow<Boolean> = _preparingImages.asStateFlow()
 
+    // Duck.ai attachments (PDF documents + downscaled images) waiting in the composer.
+    private val _draftAttachments = MutableStateFlow<List<MessageAttachment>>(emptyList())
+    val draftAttachments: StateFlow<List<MessageAttachment>> = _draftAttachments.asStateFlow()
+
+    private val _attachmentError = MutableStateFlow<String?>(null)
+    val attachmentError: StateFlow<String?> = _attachmentError.asStateFlow()
+
+    private val _preparingAttachments = MutableStateFlow(false)
+    val preparingAttachments: StateFlow<Boolean> = _preparingAttachments.asStateFlow()
+
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val toasts = _toasts.asSharedFlow()
 
     private val backend = ChatrWebViewBackend(appContext, this)
+
+    private val duckListener = object : WebViewBackendListener {
+        override fun onBridgeReady(token: String) {}
+        override fun onJobEvent(token: String, jobId: String, type: String, json: String) {
+            scope.launch { handleDuckJobEvent(jobId, type, json) }
+        }
+        override fun onWebViewStateChanged(isLoading: Boolean, url: String?) {}
+        override fun onWebViewError(message: String) {
+            android.util.Log.w(TAG, "DuckWebViewClient: $message")
+        }
+    }
+    private val duckBackend = DuckWebViewBackend(appContext, duckListener)
 
     private sealed class JobOutcome {
         data class Success(val urls: List<String>, val creationId: Long, val remaining: Int?) : JobOutcome()
@@ -142,6 +182,19 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             val trialResetAt: Long? = null,
             val retryable: Boolean = false
         ) : JobOutcome()
+    }
+
+    private sealed class DuckOutcome {
+        data class Success(
+            val text: String,
+            val title: String,
+            val reasoning: String = "",
+            val imageB64: String? = null,
+            val imageFormat: String = "jpeg",
+            val imageWidth: Int = 0,
+            val imageHeight: Int = 0
+        ) : DuckOutcome()
+        data class Failure(val error: DuckProtocol.ChatError) : DuckOutcome()
     }
 
     init {
@@ -186,24 +239,29 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         } catch (_: Exception) {}
     }
 
-    /** Background automatic proxy sourcing + Chatr-quota pre-verification. Keeps hot reserves ready. */
+    /** Background automatic proxy sourcing + provider-quota pre-verification. Keeps hot reserves ready. */
     private fun startProxyProvisionerLoop() {
         scope.launch {
             while (isActive) {
                 try {
+                    val p = activeProvisioner()
                     val target = ProxyProvisioner.TARGET_RESERVE
-                    if (provisioner.reserveCount() < target - 2) {
+                    if (p.reserveCount() < target - 2) {
                         withContext(Dispatchers.IO) {
-                            runCatching { provisioner.provisionBatch(targetCount = target, maxCandidatesPerPass = 1000) }
+                            runCatching { p.provisionBatch(targetCount = target, maxCandidatesPerPass = 1000) }
                         }
                     }
-                    _reserveCount.value = provisioner.reserveCount()
+                    _reserveCount.value = p.reserveCount()
                 } catch (_: Exception) {}
                 delay(15_000)
-                _reserveCount.value = provisioner.reserveCount()
+                _reserveCount.value = activeProvisioner().reserveCount()
             }
         }
     }
+
+    /** Chatr ↔ Duck.ai: the provisioner matching the currently selected model's provider. */
+    private fun activeProvisioner(): ProxyProvisioner =
+        if (ModelCatalog.isDuck(_settings.value.model)) duckProvisioner else provisioner
 
     private fun startWorkersAndMonitor() {
         scope.launch {
@@ -237,8 +295,13 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
                     if (!internalResetInProgress.get() && !allMessages.value.any { it.role == "assistant" && it.isActive }) {
                         internalResetInProgress.set(true)
                         try {
-                            backend.recreateWebView(clearCookies = true, clearStorage = true)
-                            if (backend.awaitBridgeReady(25_000)) refreshQuotaAndSession()
+                            if (ModelCatalog.isDuck(_settings.value.model)) {
+                                duckBackend.recreateWebView(clearCookies = true)
+                                if (duckBackend.awaitBridgeReady(25_000)) duckInitSession()
+                            } else {
+                                backend.recreateWebView(clearCookies = true, clearStorage = true)
+                                if (backend.awaitBridgeReady(25_000)) refreshQuotaAndSession()
+                            }
                         } finally {
                             internalResetInProgress.set(false)
                         }
@@ -318,9 +381,9 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         return true
     }
 
-    private fun updateExitIpAsync() {
+    private fun updateExitIpAsync(duck: Boolean = false) {
         scope.launch {
-            val ip = backend.fetchWebViewIp(timeoutMs = 8000)
+            val ip = if (duck) duckBackend.fetchWebViewIp(timeoutMs = 8000) else backend.fetchWebViewIp(timeoutMs = 8000)
             if (ip != null) {
                 lastKnownExitIp = ip
                 _status.value = _status.value.copy(publicIp = ip)
@@ -372,6 +435,11 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
     }
 
     private suspend fun processMessage(messageId: String) {
+        val first = allMessages.value.firstOrNull { it.id == messageId } ?: return
+        if (ModelCatalog.isDuck(first.model)) {
+            processDuckMessage(messageId)
+            return
+        }
         var attempt = 0
         while (true) {
             if (currentCancelled(messageId)) return
@@ -609,6 +677,465 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         }
     }
 
+    // ───────────────────────────── Duck.ai backend (second provider) ─────────────────────────────
+
+    /** WebView recreation counter of the Duck.ai backend (initial session + every silent route rotation). */
+    fun duckSessionGeneration(): Int = duckBackend.sessionGeneration.get()
+
+    private suspend fun initializeDuckBackend() {
+        _status.value = _status.value.copy(phase = EnginePhase.STARTING, detail = "Starting Duck.ai WebView backend…")
+        duckBackend.setProxyOverride(activeRouteNode)
+        duckBackend.recreateWebView(clearCookies = false)
+        val ok = duckBackend.awaitBridgeReady(timeoutMs = 35_000)
+        if (!ok) {
+            _status.value = _status.value.copy(
+                phase = EnginePhase.ERROR,
+                webViewReady = false,
+                detail = "Duck.ai backend unavailable — retrying automatically"
+            )
+            return
+        }
+        duckInitSession()
+    }
+
+    private suspend fun ensureDuckBackendReady(): Boolean {
+        if (duckBackend.webView == null) {
+            internalResetInProgress.set(true)
+            try { initializeDuckBackend() } finally { internalResetInProgress.set(false) }
+            return duckBackend.isBridgeReady
+        }
+        if (!duckBackend.isBridgeReady) {
+            val ok = duckBackend.awaitBridgeReady(timeoutMs = 25_000)
+            if (!ok) {
+                internalResetInProgress.set(true)
+                try {
+                    duckBackend.recreateWebView(clearCookies = false)
+                    if (!duckBackend.awaitBridgeReady(timeoutMs = 25_000)) return false
+                } finally {
+                    internalResetInProgress.set(false)
+                }
+            }
+        }
+        return duckBackend.isBridgeReady
+    }
+
+    /** GET /duckchat/v1/status through the live Duck WebView → classified availability of this route. */
+    private suspend fun duckInitSession(): DuckProtocol.StatusInfo? {
+        val r = duckBackend.initSession(timeoutMs = 25_000)
+        if (!r.ok) {
+            _status.value = _status.value.copy(phase = EnginePhase.ERROR, webViewReady = duckBackend.isBridgeReady, detail = "Duck.ai session initializing…")
+            return null
+        }
+        val j = runCatching { JSONObject(r.json) }.getOrNull() ?: return null
+        val info = DuckProtocol.parseStatus(j.optInt("httpStatus", 0), j.optString("body", ""))
+        _status.value = _status.value.copy(
+            phase = if (info.available) EnginePhase.READY else EnginePhase.ERROR,
+            detail = if (info.available) "Duck.ai ready" else "Duck.ai session refresh needed",
+            webViewReady = duckBackend.isBridgeReady,
+            activeProxyId = currentActiveProxy()?.id,
+            activeProxyLabel = currentActiveProxy()?.displayAddress ?: "Direct connection"
+        )
+        updateExitIpAsync(duck = true)
+        android.util.Log.i(TAG, "Duck session: http=${info.httpStatus}, available=${info.available}, statusV2=${info.statusV2}, limit=${info.limitType}, route=${activeRouteNode?.displayAddress ?: "Direct"}")
+        return info
+    }
+
+    private suspend fun handleDuckJobEvent(jobId: String, type: String, json: String) {
+        val j = runCatching { JSONObject(json) }.getOrNull() ?: JSONObject()
+        val m = allMessages.value.firstOrNull { it.id == jobId } ?: return
+        if (m.status == MsgStatus.CANCELLED) return
+        when (type) {
+            "accepted" -> {
+                if (m.isActive) repo.upsertMessage(m.copy(status = MsgStatus.GENERATING, updatedAt = System.currentTimeMillis()))
+            }
+            "delta" -> {
+                val text = j.optString("text", "")
+                val reasoning = j.optString("reasoning", "")
+                duckStreamAnswer[jobId] = text
+                val cur = allMessages.value.firstOrNull { it.id == jobId } ?: return
+                if (cur.isActive) {
+                    repo.upsertMessage(cur.copy(
+                        status = MsgStatus.GENERATING,
+                        answer = text,
+                        reasoning = reasoning,
+                        updatedAt = System.currentTimeMillis()
+                    ))
+                }
+            }
+            "completed" -> {
+                val text = j.optString("text", duckStreamAnswer[jobId] ?: "")
+                val reasoning = j.optString("reasoning", "")
+                val img = j.optJSONObject("image")
+                val b64 = img?.optString("b64", "")?.takeIf { it.isNotBlank() }
+                duckJobDeferreds[jobId]?.complete(
+                    DuckOutcome.Success(
+                        text = text,
+                        title = j.optString("title", ""),
+                        reasoning = reasoning,
+                        imageB64 = b64,
+                        imageFormat = img?.optString("format", "jpeg") ?: "jpeg",
+                        imageWidth = img?.optInt("width", 0) ?: 0,
+                        imageHeight = img?.optInt("height", 0) ?: 0
+                    )
+                )
+            }
+            "error" -> {
+                val status = j.optInt("status", 0)
+                val body = j.optString("body", "")
+                val network = j.optBoolean("network", false)
+                val err = DuckProtocol.classifyChatError(status, body, network)
+                duckJobDeferreds[jobId]?.complete(DuckOutcome.Failure(err))
+            }
+            else -> {}
+        }
+    }
+
+    private suspend fun handleDuckSuccess(m: ChatMessage, outcome: DuckOutcome.Success) {
+        val text = outcome.text.trim()
+        val imagePath = outcome.imageB64?.let { saveDuckImage(m.id, it, outcome.imageFormat) }
+        if (text.isEmpty() && imagePath == null) {
+            markFailed(m, "Duck.ai returned an empty answer — tap retry.")
+            return
+        }
+        val aspect = if (outcome.imageWidth > 0 && outcome.imageHeight > 0) {
+            "${outcome.imageWidth}:${outcome.imageHeight}"
+        } else m.aspectRatio
+        repo.upsertMessage(m.copy(
+            status = MsgStatus.COMPLETED,
+            answer = outcome.text,
+            reasoning = outcome.reasoning,
+            localPaths = if (imagePath != null) listOf(imagePath) else m.localPaths,
+            aspectRatio = aspect,
+            statusDetail = "",
+            exitIp = _status.value.publicIp ?: m.exitIp,
+            proxyLabel = currentActiveProxy()?.displayAddress ?: "Direct",
+            updatedAt = System.currentTimeMillis()
+        ))
+        repo.touchThread(m.threadId, System.currentTimeMillis())
+        _status.value = _status.value.copy(phase = EnginePhase.READY, detail = "Duck.ai ready")
+        android.util.Log.i(TAG, "Duck job ${m.id} COMPLETED: ${outcome.text.length} chars, reasoning=${outcome.reasoning.length}, image=${imagePath != null}, route=${activeRouteNode?.displayAddress ?: "Direct"}")
+        // A completed chat proves this route still has quota — keep it warm for the next turn.
+        activeRouteNode?.let { node -> duckProvisioner.reportRemaining(node, 1, null) }
+    }
+
+    /** Saves a Create Image tool result (raw base64 from the generate-image ui-component frame) to local storage. */
+    private suspend fun saveDuckImage(messageId: String, b64: String, format: String): String? = withContext(Dispatchers.IO) {
+        try {
+            val ext = when (format.lowercase()) {
+                "png" -> "png"
+                "webp" -> "webp"
+                "gif" -> "gif"
+                else -> "jpg"
+            }
+            val dir = File(appContext.filesDir, "images").apply { mkdirs() }
+            val dest = File(dir, "duck_${messageId}.$ext")
+            val bytes = java.util.Base64.getDecoder().decode(b64)
+            dest.writeBytes(bytes)
+            if (dest.length() == 0L) { dest.delete(); null } else dest.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Builds the bridge request options for the current Duck.ai composer toggles (Reasoning / Tools / Customize). */
+    private fun duckRequestOptions(): JSONObject {
+        val s = _settings.value
+        val options = JSONObject()
+        val effort = DuckProtocol.reasoningEffortFor(s.model, s.duckReasoning && DuckProtocol.supportsReasoningToggle(s.model))
+        if (!effort.isNullOrBlank()) options.put("reasoningEffort", effort)
+        if (s.duckWebSearch) options.put("canUseWebSearch", true)
+        if (s.duckCreateImage) options.put("createImage", true)
+        DuckProtocol.buildCustomization(s.duckCustomTone, s.duckCustomLength, s.duckCustomInstructions)?.let { cust ->
+            options.put("customization", cust)
+        }
+        return options
+    }
+
+    /**
+     * Duck.ai job loop — same invisible recovery contract as Chatr:
+     * a 429/418 limit or anti-bot gate NEVER reaches the UI; the engine silently rotates to a
+     * fresh verified route (fresh exit IP + cleared duck.ai cookies + rebuilt WebView), re-checks
+     * /duckchat/v1/status and re-dispatches the SAME prompt.
+     */
+    private suspend fun processDuckMessage(messageId: String) {
+        var attempt = 0
+        while (true) {
+            if (currentCancelled(messageId)) return
+            var m = allMessages.value.firstOrNull { it.id == messageId } ?: return
+            if (!m.isActive) return
+
+            if (m.sentPrompt.isBlank()) {
+                // Duck.ai gets the real thread history as context — no prompt-memory merging.
+                m = m.copy(sentPrompt = m.text, memoryMerged = false, updatedAt = System.currentTimeMillis())
+                repo.upsertMessage(m)
+            }
+
+            if (_settings.value.preferProxyFirst && activeRouteNode == null) {
+                acquireProtectedDuckRouteSilently { currentCancelled(messageId) }
+                if (currentCancelled(messageId)) return
+                m = allMessages.value.firstOrNull { it.id == messageId } ?: return
+            }
+
+            val ready = ensureDuckBackendReady()
+            if (!ready) {
+                attempt++
+                internalResetInProgress.set(true)
+                try {
+                    duckBackend.recreateWebView(clearCookies = false)
+                    duckBackend.awaitBridgeReady(20_000)
+                    duckInitSession()
+                } finally {
+                    internalResetInProgress.set(false)
+                }
+                delay(1500)
+                continue
+            }
+
+            repo.upsertMessage(m.copy(
+                status = MsgStatus.SUBMITTING,
+                statusDetail = "",
+                answer = "",
+                reasoning = "",
+                localPaths = emptyList(),
+                exitIp = _status.value.publicIp ?: "",
+                proxyLabel = currentActiveProxy()?.displayAddress ?: "Direct",
+                updatedAt = System.currentTimeMillis()
+            ))
+            _status.value = _status.value.copy(phase = EnginePhase.GENERATING, detail = "Chatting with Duck.ai…")
+
+            val threadMessages = repo.getMessagesForThreadSync(m.threadId)
+            val allowedAttachments = duckAllowedAttachmentIds(threadMessages, m)
+            val historyJson = DuckProtocol.buildHistory(
+                threadMessages,
+                m,
+                encodeAttachment = { att ->
+                    if (att.id in allowedAttachments) DuckProtocol.encodeAttachmentPart(att) else null
+                }
+            ).toString()
+            val deferred = CompletableDeferred<DuckOutcome>()
+            duckJobDeferreds[messageId] = deferred
+            duckStreamAnswer[messageId] = ""
+            try {
+                val startReply = duckBackend.startChat(
+                    jobId = messageId,
+                    model = m.model,
+                    messagesJson = historyJson,
+                    options = duckRequestOptions()
+                )
+                if (!startReply.ok) {
+                    throw IllegalStateException(parseMessage(startReply.json) ?: "Could not dispatch prompt to Duck.ai")
+                }
+
+                val outcome = withTimeoutOrNull(10 * 60 * 1000L) { deferred.await() }
+                if (currentCancelled(messageId)) return
+
+                when (outcome) {
+                    is DuckOutcome.Success -> {
+                        handleDuckSuccess(m, outcome)
+                        return
+                    }
+                    is DuckOutcome.Failure -> {
+                        val err = outcome.error
+                        android.util.Log.w(TAG, "Duck job $messageId failure (status=${err.status}, type=${err.type}, limit=${err.limitHit}, retryable=${err.retryable}, attempt=$attempt): ${err.message.take(200)}")
+                        val recoverable = err.limitHit || err.retryable || attempt < 1
+                        if (recoverable && attempt < 6) {
+                            acquireFreshDuckQuotaSilently(messageId, forceSwitch = err.limitHit)
+                            if (currentCancelled(messageId)) return
+                            attempt++
+                            continue
+                        }
+                        markFailed(m, err.message)
+                        return
+                    }
+                    null -> {
+                        duckBackend.cancelJob(messageId)
+                        if (attempt < 3) {
+                            attempt++
+                            acquireFreshDuckQuotaSilently(messageId, forceSwitch = true)
+                            if (currentCancelled(messageId)) return
+                            continue
+                        }
+                        markFailed(m, "Duck.ai is taking unusually long — tap retry.")
+                        return
+                    }
+                }
+            } catch (e: Exception) {
+                if (currentCancelled(messageId)) return
+                attempt++
+                internalResetInProgress.set(true)
+                try {
+                    duckBackend.recreateWebView(clearCookies = false)
+                    if (duckBackend.awaitBridgeReady(20_000)) duckInitSession()
+                } finally {
+                    internalResetInProgress.set(false)
+                }
+                delay(minOf(1200L * attempt, 6000L))
+                continue
+            } finally {
+                duckJobDeferreds.remove(messageId)
+                duckStreamAnswer.remove(messageId)
+            }
+        }
+    }
+
+    /**
+     * Invisible Duck.ai limit recovery: loops until a route with chat quota is live (or the prompt
+     * is cancelled). When [forceSwitch] is true the current route is known capped (429/418) and its
+     * own status endpoint is not trusted — the engine goes straight to fresh verified routes.
+     */
+    private suspend fun acquireFreshDuckQuotaSilently(messageId: String, forceSwitch: Boolean) {
+        val triedAddresses = mutableSetOf<String>().apply { activeRouteNode?.let { add(it.displayAddress) } }
+        var round = 0
+
+        while (scope.isActive) {
+            if (currentCancelled(messageId)) return
+            round++
+            if (round % 8 == 0) triedAddresses.clear()
+
+            val cur = allMessages.value.firstOrNull { it.id == messageId }
+            if (cur != null && cur.status != MsgStatus.GENERATING) {
+                repo.upsertMessage(cur.copy(status = MsgStatus.GENERATING, statusDetail = "", updatedAt = System.currentTimeMillis()))
+            }
+
+            val acquired = sessionMutex.withLock {
+                if (currentCancelled(messageId)) return@withLock false
+
+                // 0) Non-limit failure (network blip): current route may still be fine — re-check status.
+                if (!forceSwitch && round == 1 && duckBackend.isBridgeReady) {
+                    val info = duckInitSession()
+                    if (info?.available == true) return@withLock true
+                }
+
+                // 1) Operator's manual proxies, verified against duck.ai's status oracle.
+                val manualList = _settings.value.proxies.filter { it.displayAddress !in triedAddresses }
+                if (manualList.isNotEmpty()) {
+                    val sample = manualList.take(12)
+                    val probed = withContext(Dispatchers.IO) {
+                        sample.map { p -> async { ProxyManager.probeDuckQuota(baseHttp, p, timeoutMs = 4500) to p } }.awaitAll()
+                    }
+                        .filter { it.first.ok && (it.first.remaining ?: 0) > 0 }
+                        .sortedBy { it.first.latencyMs }
+                    for ((probe, node) in probed) {
+                        if (currentCancelled(messageId)) return@withLock false
+                        triedAddresses.add(node.displayAddress)
+                        if (switchDuckRouteTo(node)) {
+                            updateProxyNode(node.copy(lastOk = true, latencyMs = probe.latencyMs, exitIp = ""))
+                            return@withLock true
+                        }
+                    }
+                }
+
+                // 2) Hot standby reserve of pre-verified Duck routes. Re-probe right before switching:
+                // public proxy reserves can die between verification and checkout, and a dead proxy
+                // must cost one 4.5s HTTP probe — not a torn-down WebView.
+                for (i in 0 until 8) {
+                    if (currentCancelled(messageId)) return@withLock false
+                    val picked = duckProvisioner.checkoutReserve(emptySet(), triedAddresses.toSet()) ?: break
+                    val node = picked.node
+                    triedAddresses.add(node.displayAddress)
+                    val probe = withContext(Dispatchers.IO) { ProxyManager.probeDuckQuota(baseHttp, node, timeoutMs = 4500) }
+                    if (!(probe.ok && (probe.remaining ?: 0) > 0)) {
+                        duckProvisioner.reportProxyOutcome(node, false)
+                        continue
+                    }
+                    android.util.Log.i(TAG, "Duck: trying reserve ${node.displayAddress} (expected rem=${picked.remaining}, probeMs=${probe.latencyMs})")
+                    if (switchDuckRouteTo(node)) return@withLock true
+                    duckProvisioner.reportProxyOutcome(node, false)
+                }
+
+                // 3) Reserve running low → synchronously provision fresh Duck-verified proxies.
+                withContext(Dispatchers.IO) {
+                    runCatching { duckProvisioner.provisionBatch(targetCount = 8, maxCandidatesPerPass = 420) }
+                }
+                _reserveCount.value = duckProvisioner.reserveCount()
+                false
+            }
+
+            if (acquired) return
+            if (currentCancelled(messageId)) return
+            delay(1200)
+        }
+    }
+
+    /** Applies proxy route, rebuilds a fresh Duck.ai WebView session (duck.ai cookies cleared), verifies chat available. */
+    private suspend fun switchDuckRouteTo(candidate: ProxyNode?): Boolean {
+        internalResetInProgress.set(true)
+        try {
+            val prevPhase = _status.value.phase
+            duckBackend.setProxyOverride(candidate)
+            activeRouteNode = candidate
+            duckBackend.recreateWebView(clearCookies = true)
+            if (!duckBackend.awaitBridgeReady(timeoutMs = 12_000)) return false
+
+            val info = duckInitSession()
+            val available = info?.available == true
+            candidate?.let { node ->
+                duckLedgerRecord(node, available, info?.resetAtMs)
+            }
+            val busy = prevPhase == EnginePhase.GENERATING ||
+                allMessages.value.any { it.role == "assistant" && it.isActive }
+            _status.value = _status.value.copy(
+                phase = if (busy) EnginePhase.GENERATING else if (available) EnginePhase.READY else EnginePhase.RESETTING_SESSION,
+                detail = if (available) (if (busy) "Chatting with Duck.ai…" else "Duck.ai ready") else "Refreshing Duck.ai route…",
+                webViewReady = duckBackend.isBridgeReady,
+                activeProxyId = candidate?.id,
+                activeProxyLabel = candidate?.displayAddress ?: "Direct connection"
+            )
+            updateExitIpAsync(duck = true)
+            if (available) {
+                candidate?.let { node -> duckProvisioner.reportRemaining(node, 1, info?.resetAtMs) }
+                android.util.Log.i(TAG, "Duck route active: ${candidate?.displayAddress ?: "Direct"}, statusV2=${info?.statusV2}")
+                return true
+            }
+            return false
+        } catch (_: Exception) {
+            return false
+        } finally {
+            internalResetInProgress.set(false)
+        }
+    }
+
+    private fun duckLedgerRecord(node: ProxyNode, available: Boolean, resetAtMs: Long?) {
+        duckProxyLedger.record(node.displayAddress, if (available) 1 else 0, resetAtMs)
+    }
+
+    private suspend fun acquireProtectedDuckRouteSilently(isCancelled: () -> Boolean) {
+        val tried = mutableSetOf<String>()
+        while (scope.isActive && !isCancelled()) {
+            val done = sessionMutex.withLock {
+                if (isCancelled()) return@withLock false
+                for (i in 0 until 8) {
+                    val picked = duckProvisioner.checkoutReserve(emptySet(), tried) ?: break
+                    val node = picked.node
+                    tried.add(node.displayAddress)
+                    val probe = withContext(Dispatchers.IO) { ProxyManager.probeDuckQuota(baseHttp, node, timeoutMs = 4500) }
+                    if (!(probe.ok && (probe.remaining ?: 0) > 0)) {
+                        duckProvisioner.reportProxyOutcome(node, false)
+                        continue
+                    }
+                    if (switchDuckRouteTo(node)) return@withLock true
+                    duckProvisioner.reportProxyOutcome(node, false)
+                }
+                withContext(Dispatchers.IO) {
+                    runCatching { duckProvisioner.provisionBatch(targetCount = 10, maxCandidatesPerPass = 500) }
+                }
+                _reserveCount.value = duckProvisioner.reserveCount()
+                false
+            }
+            if (done) return
+            delay(1200)
+        }
+    }
+
+    private suspend fun acquireFreshDuckQuotaForManualRefresh() {
+        for (i in 0 until 5) {
+            val picked = duckProvisioner.checkoutReserve(emptySet(), emptySet()) ?: break
+            val probe = withContext(Dispatchers.IO) { ProxyManager.probeDuckQuota(baseHttp, picked.node, timeoutMs = 4500) }
+            if (probe.ok && (probe.remaining ?: 0) > 0 && switchDuckRouteTo(picked.node)) return
+            duckProvisioner.reportProxyOutcome(picked.node, false)
+        }
+    }
+
     // ─────────────────── Invisible limit bypass (never shown in UI) ───────────────────
 
     /**
@@ -742,7 +1269,10 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
 
     fun sendPrompt(rawPrompt: String) {
         val prompt = rawPrompt.trim()
-        if (prompt.isEmpty()) return
+        val pendingDuckAttachments = if (ModelCatalog.isDuck(_settings.value.model)) _draftAttachments.value else emptyList()
+        // Duck.ai allows sending attachments with no text body; Chatr still requires a prompt.
+        if (prompt.isEmpty() && pendingDuckAttachments.isEmpty()) return
+        val titleSource = prompt.ifBlank { "Files: " + pendingDuckAttachments.joinToString(", ") { it.name } }
         val now = System.currentTimeMillis()
         var tid = _activeThreadId.value
         val existingThread = threads.value.firstOrNull { it.id == tid }
@@ -750,15 +1280,17 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         if (tid == null || existingThread == null) {
             tid = UUID.randomUUID().toString()
             _activeThreadId.value = tid
-            repo.upsertThread(ChatThread(id = tid, title = makeTitle(prompt), createdAt = now, updatedAt = now))
+            repo.upsertThread(ChatThread(id = tid, title = makeTitle(titleSource), createdAt = now, updatedAt = now))
         } else {
             val userCount = allMessages.value.count { it.threadId == tid && it.role == "user" }
-            val newTitle = if (userCount == 0) makeTitle(prompt) else existingThread.title
+            val newTitle = if (userCount == 0) makeTitle(titleSource) else existingThread.title
             repo.touchThread(tid, now, titleIfDefault = newTitle)
         }
 
-        val explicitRefs = _draftImages.value.map { it.localPath }
         val s = _settings.value
+        val duckSel = ModelCatalog.isDuck(s.model)
+        val explicitRefs = if (duckSel) emptyList() else _draftImages.value.map { it.localPath }
+        val duckAttachments = if (duckSel) _draftAttachments.value else emptyList()
         val priorMsgs = repo.getMessagesForThreadSync(tid)
         val lastCompletedImg = priorMsgs
             .filter { it.role == "assistant" && it.status == MsgStatus.COMPLETED && it.localPaths.isNotEmpty() }
@@ -767,21 +1299,33 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
 
         // Edit consistency: after an edit/generation, follow-up change prompts automatically chain to
         // the latest image in this thread (image_edit on last result) instead of starting a new txt2img scene.
-        val chainLastImage = explicitRefs.isEmpty() &&
+        // Duck.ai models are text-only — no image attachments, no edit chain.
+        val chainLastImage = !duckSel &&
+            explicitRefs.isEmpty() &&
             s.memoryEnabled &&
             lastCompletedImg != null &&
             PromptMemory.isFollowUpEdit(prompt)
 
         val refPaths = when {
+            duckSel -> emptyList()
             explicitRefs.isNotEmpty() -> explicitRefs
             chainLastImage && lastCompletedImg != null -> listOf(lastCompletedImg)
             else -> emptyList()
         }
-        val genMode = if (refPaths.isNotEmpty()) "image_edit" else "txt2img"
-        val effAutoOptimize = if (genMode == "image_edit") false else s.autoOptimize
+        val genMode = when {
+            duckSel -> "chat"
+            refPaths.isNotEmpty() -> "image_edit"
+            else -> "txt2img"
+        }
+        val effAutoOptimize = if (duckSel || genMode == "image_edit") false else s.autoOptimize
 
-        _draftImages.value = emptyList()
-        _draftImageError.value = null
+        if (!duckSel) {
+            _draftImages.value = emptyList()
+            _draftImageError.value = null
+        } else {
+            _draftAttachments.value = emptyList()
+            _attachmentError.value = null
+        }
 
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -796,6 +1340,7 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             status = MsgStatus.COMPLETED,
             genMode = genMode,
             refImages = refPaths,
+            attachments = duckAttachments,
             createdAt = now,
             updatedAt = now
         )
@@ -813,6 +1358,7 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
             statusDetail = "",
             genMode = genMode,
             refImages = refPaths,
+            attachments = duckAttachments,
             createdAt = now + 1,
             updatedAt = now + 1
         )
@@ -904,6 +1450,109 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         _draftImageError.value = null
     }
 
+    // ───────────────────────── Duck.ai attachments (PDF docs + images) ─────────────────────────
+
+    /**
+     * Imports files picked for a Duck.ai chat turn. Accepts PDF documents and images (the two
+     * media types the live duck.ai Free tier supports) and enforces its limits:
+     * PDF ≤ 5 MB each, ≤ 3 PDFs, ≤ 5 MB combined; images ≤ 3, resized to 512 px.
+     */
+    fun addDuckAttachments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            _preparingAttachments.value = true
+            try {
+                for (uri in uris) {
+                    val current = _draftAttachments.value
+                    val mime = (appContext.contentResolver.getType(uri) ?: "").lowercase()
+                    val rawName = AttachmentStore.displayName(appContext, uri)
+                    val lowerName = rawName.lowercase()
+                    val isPdf = mime == "application/pdf" || lowerName.endsWith(".pdf")
+                    val isImage = mime.startsWith("image/") ||
+                        lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
+                        lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp") ||
+                        lowerName.endsWith(".gif")
+
+                    when {
+                        isPdf -> {
+                            if (current.count { !it.isImage } >= AttachmentStore.MAX_PDF_FILES) {
+                                _attachmentError.value = "Up to ${AttachmentStore.MAX_PDF_FILES} PDFs per message (Duck.ai free limit)."
+                                continue
+                            }
+                            val result = AttachmentStore.importPdf(appContext, uri)
+                            val att = result.attachment
+                            if (att == null) {
+                                _attachmentError.value = result.error ?: "Could not attach that PDF."
+                                continue
+                            }
+                            val combined = current.filter { !it.isImage }.sumOf { it.sizeBytes } + att.sizeBytes
+                            if (combined > AttachmentStore.MAX_PDF_BYTES) {
+                                AttachmentStore.deleteLocal(att)
+                                _attachmentError.value = "PDFs exceed the 5 MB combined Duck.ai free limit."
+                                continue
+                            }
+                            _draftAttachments.value = _draftAttachments.value + att
+                            _attachmentError.value = null
+                        }
+                        isImage -> {
+                            if (current.count { it.isImage } >= AttachmentStore.MAX_IMAGES) {
+                                _attachmentError.value = "Up to ${AttachmentStore.MAX_IMAGES} images per message (Duck.ai free limit)."
+                                continue
+                            }
+                            val result = AttachmentStore.importImage(appContext, uri)
+                            val att = result.attachment
+                            if (att == null) {
+                                _attachmentError.value = result.error ?: "Could not attach that image."
+                                continue
+                            }
+                            _draftAttachments.value = _draftAttachments.value + att
+                            _attachmentError.value = null
+                        }
+                        else -> {
+                            _attachmentError.value = "Duck.ai free chats accept PDF documents and images only."
+                        }
+                    }
+                }
+            } finally {
+                _preparingAttachments.value = false
+            }
+        }
+    }
+
+    fun removeDraftAttachment(id: String) {
+        val att = _draftAttachments.value.firstOrNull { it.id == id }
+        _draftAttachments.value = _draftAttachments.value.filterNot { it.id == id }
+        att?.let { AttachmentStore.deleteLocal(it) }
+    }
+
+    fun clearAttachmentError() {
+        _attachmentError.value = null
+    }
+
+    /**
+     * Attachments are re-sent on every stateless Duck.ai turn (full history), so older turns are
+     * included only while the request stays under ~7.5 MB of raw file bytes; newest turns win.
+     */
+    private fun duckAllowedAttachmentIds(history: List<ChatMessage>, current: ChatMessage): Set<String> {
+        val candidates = history
+            .filter { it.threadId == current.threadId && it.createdAt < current.createdAt }
+            .filter { ModelCatalog.isDuck(it.model) && it.role == "user" && it.attachments.isNotEmpty() }
+            .sortedBy { it.createdAt }
+        var budget = 7_500_000L
+        val allowed = mutableSetOf<String>()
+        for (msg in candidates.asReversed()) {
+            for (att in msg.attachments) {
+                val size = runCatching { java.io.File(att.localPath).length() }.getOrDefault(0L)
+                    .let { if (it > 0) it else att.sizeBytes }
+                if (size <= budget) {
+                    allowed.add(att.id)
+                    budget -= size
+                }
+            }
+        }
+        return allowed
+    }
+
     private suspend fun putJpegToPresignedUrl(uploadUrl: String, file: File): Boolean = withContext(Dispatchers.IO) {
         val routes = listOf(currentActiveProxy(), null) // try same proxy as session first, then direct S3 PUT
         for (route in routes) {
@@ -989,7 +1638,10 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
     }
 
     fun protectDirectIpNow() {
-        scope.launch { acquireProtectedProxyRouteSilently { false } }
+        scope.launch {
+            if (ModelCatalog.isDuck(_settings.value.model)) acquireProtectedDuckRouteSilently { false }
+            else acquireProtectedProxyRouteSilently { false }
+        }
     }
 
     private suspend fun acquireProtectedProxyRouteSilently(isCancelled: () -> Boolean) {
@@ -1036,11 +1688,15 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
 
     fun retryMessage(assistantMessageId: String, verbatim: Boolean = false) {
         val m = allMessages.value.firstOrNull { it.id == assistantMessageId && it.role == "assistant" } ?: return
+        val isDuck = ModelCatalog.isDuck(m.model)
         repo.upsertMessage(m.copy(
             status = MsgStatus.QUEUED,
             statusDetail = "",
-            sentPrompt = if (verbatim) m.text else m.sentPrompt,
+            sentPrompt = if (verbatim || isDuck) m.text else m.sentPrompt,
             memoryMerged = if (verbatim) false else m.memoryMerged,
+            answer = if (isDuck) "" else m.answer,
+            reasoning = if (isDuck) "" else m.reasoning,
+            localPaths = if (isDuck) emptyList() else m.localPaths,
             updatedAt = System.currentTimeMillis()
         ))
         workChannel.trySend(Unit)
@@ -1053,7 +1709,13 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         activeJobDeferreds[assistantMessageId]?.complete(
             JobOutcome.Failure("CANCELLED", "Cancelled", limitHit = false, status = 0)
         )
-        scope.launch { backend.cancelJob(assistantMessageId) }
+        duckJobDeferreds[assistantMessageId]?.complete(
+            DuckOutcome.Failure(DuckProtocol.ChatError(0, "CANCELLED", "Cancelled", limitHit = false, retryable = false))
+        )
+        scope.launch {
+            if (ModelCatalog.isDuck(m.model)) duckBackend.cancelJob(assistantMessageId)
+            else backend.cancelJob(assistantMessageId)
+        }
     }
 
     /** Manual session refresh from diagnostics sheet; also silently upgrades to fresh proxy if current IP has 0 left. */
@@ -1063,17 +1725,29 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
                 internalResetInProgress.set(true)
                 try {
                     _status.value = _status.value.copy(phase = EnginePhase.RESETTING_SESSION, detail = "Refreshing session…")
-                    backend.recreateWebView(clearCookies = true, clearStorage = true)
-                    backend.awaitBridgeReady(timeoutMs = 25_000)
-                    val ok = refreshQuotaAndSession()
-                    val rem = _quota.value.remaining
-                    if (ok && (rem == null || rem == 0) && activeRouteNode == null) {
-                        // Direct IP is capped — silently move to a pre-verified fresh IP right now.
-                        internalResetInProgress.set(false)
-                        acquireFreshQuotaForManualRefresh()
-                    }
-                    if (manual) {
-                        _toasts.tryEmit("Session refreshed · ${_quota.value.remaining ?: "?"} free left · All chat preserved.")
+                    if (ModelCatalog.isDuck(_settings.value.model)) {
+                        duckBackend.recreateWebView(clearCookies = true)
+                        duckBackend.awaitBridgeReady(timeoutMs = 25_000)
+                        val info = duckInitSession()
+                        if (info?.available != true) {
+                            // Current exit IP is capped for Duck.ai — silently move to a fresh verified route.
+                            internalResetInProgress.set(false)
+                            acquireFreshDuckQuotaForManualRefresh()
+                        }
+                        if (manual) _toasts.tryEmit("Duck.ai session refreshed · Chat preserved.")
+                    } else {
+                        backend.recreateWebView(clearCookies = true, clearStorage = true)
+                        backend.awaitBridgeReady(timeoutMs = 25_000)
+                        val ok = refreshQuotaAndSession()
+                        val rem = _quota.value.remaining
+                        if (ok && (rem == null || rem == 0) && activeRouteNode == null) {
+                            // Direct IP is capped — silently move to a pre-verified fresh IP right now.
+                            internalResetInProgress.set(false)
+                            acquireFreshQuotaForManualRefresh()
+                        }
+                        if (manual) {
+                            _toasts.tryEmit("Session refreshed · ${_quota.value.remaining ?: "?"} free left · All chat preserved.")
+                        }
                     }
                 } finally {
                     internalResetInProgress.set(false)
@@ -1096,20 +1770,36 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
                 val pool = _settings.value.proxies
                 internalResetInProgress.set(true)
                 try {
-                    var switched = false
-                    for (candidate in pool.shuffled().take(6)) {
-                        backend.setProxyOverride(candidate)
-                        activeRouteNode = candidate
-                        backend.recreateWebView(clearCookies = true, clearStorage = true)
-                        if (backend.awaitBridgeReady(20_000) && refreshQuotaAndSession() && (_quota.value.remaining ?: 0) > 0) {
-                            switched = true
-                            break
+                    if (ModelCatalog.isDuck(_settings.value.model)) {
+                        var switched = false
+                        for (candidate in pool.shuffled().take(6)) {
+                            val probe = withContext(Dispatchers.IO) { ProxyManager.probeDuckQuota(baseHttp, candidate, timeoutMs = 4500) }
+                            if (probe.ok && (probe.remaining ?: 0) > 0 && switchDuckRouteTo(candidate)) {
+                                switched = true
+                                break
+                            }
                         }
+                        if (!switched) {
+                            internalResetInProgress.set(false)
+                            acquireFreshDuckQuotaForManualRefresh()
+                        }
+                        _toasts.tryEmit("Duck.ai route refreshed · Context kept.")
+                    } else {
+                        var switched = false
+                        for (candidate in pool.shuffled().take(6)) {
+                            backend.setProxyOverride(candidate)
+                            activeRouteNode = candidate
+                            backend.recreateWebView(clearCookies = true, clearStorage = true)
+                            if (backend.awaitBridgeReady(20_000) && refreshQuotaAndSession() && (_quota.value.remaining ?: 0) > 0) {
+                                switched = true
+                                break
+                            }
+                        }
+                        if (!switched) {
+                            acquireFreshQuotaForManualRefresh()
+                        }
+                        _toasts.tryEmit("Route refreshed · ${_quota.value.remaining ?: "?"} free left · Context kept.")
                     }
-                    if (!switched) {
-                        acquireFreshQuotaForManualRefresh()
-                    }
-                    _toasts.tryEmit("Route refreshed · ${_quota.value.remaining ?: "?"} free left · Context kept.")
                 } finally {
                     internalResetInProgress.set(false)
                 }
@@ -1123,15 +1813,25 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
                 val target = if (proxyId == null) null else _settings.value.proxies.firstOrNull { it.id == proxyId }
                 internalResetInProgress.set(true)
                 try {
-                    activeRouteNode = target
-                    backend.setProxyOverride(target)
-                    backend.recreateWebView(clearCookies = true, clearStorage = true)
-                    backend.awaitBridgeReady(timeoutMs = 25_000)
-                    refreshQuotaAndSession()
-                    _toasts.tryEmit(
-                        if (target == null) "Using direct connection now."
-                        else "Active proxy: ${target.displayAddress}"
-                    )
+                    if (ModelCatalog.isDuck(_settings.value.model)) {
+                        internalResetInProgress.set(false)
+                        val ok = switchDuckRouteTo(target)
+                        if (target != null && ok) updateProxyNode(target.copy(lastOk = true))
+                        _toasts.tryEmit(
+                            if (target == null) "Duck.ai using direct connection now."
+                            else "Duck.ai active proxy: ${target.displayAddress}"
+                        )
+                    } else {
+                        activeRouteNode = target
+                        backend.setProxyOverride(target)
+                        backend.recreateWebView(clearCookies = true, clearStorage = true)
+                        backend.awaitBridgeReady(timeoutMs = 25_000)
+                        refreshQuotaAndSession()
+                        _toasts.tryEmit(
+                            if (target == null) "Using direct connection now."
+                            else "Active proxy: ${target.displayAddress}"
+                        )
+                    }
                 } finally {
                     internalResetInProgress.set(false)
                 }
@@ -1237,6 +1937,18 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
         if (!prev.preferProxyFirst && next.preferProxyFirst && activeRouteNode == null) {
             protectDirectIpNow()
         }
+        // Switching to a Duck.ai model: warm the hidden Duck WebView in the background so the
+        // first prompt (and Open WebView) is instant.
+        if (!ModelCatalog.isDuck(prev.model) && ModelCatalog.isDuck(next.model)) {
+            scope.launch {
+                sessionMutex.withLock {
+                    if (duckSelected() && !duckBackend.isBridgeReady && duckBackend.webView == null) {
+                        internalResetInProgress.set(true)
+                        try { initializeDuckBackend() } finally { internalResetInProgress.set(false) }
+                    }
+                }
+            }
+        }
     }
 
     fun selectThread(threadId: String?) {
@@ -1268,14 +1980,26 @@ class GenerationEngine(private val appContext: Context) : WebViewBackendListener
 
     fun attachToActivity(activity: android.app.Activity) {
         backend.attachHiddenToActivity(activity)
+        duckBackend.attachHiddenToActivity(activity)
     }
+
+    private fun duckSelected(): Boolean = ModelCatalog.isDuck(_settings.value.model)
 
     fun reloadBackendWebView() {
-        mainHandler.post { backend.webView?.reload() }
+        mainHandler.post {
+            if (duckSelected()) duckBackend.webView?.reload() else backend.webView?.reload()
+        }
     }
 
-    suspend fun attachWebViewTo(container: android.view.ViewGroup) = backend.attachToContainer(container)
-    suspend fun detachWebViewToHidden() = backend.detachToHidden()
+    /** "Open Live WebView" shows the hidden WebView of the currently selected provider (Chatr or Duck.ai). */
+    suspend fun attachWebViewTo(container: android.view.ViewGroup) {
+        if (duckSelected()) duckBackend.attachToContainer(container) else backend.attachToContainer(container)
+    }
+
+    suspend fun detachWebViewToHidden() {
+        backend.detachToHidden()
+        duckBackend.detachToHidden()
+    }
 
     // ───────────────────────────── WebView callbacks ─────────────────────────────
 

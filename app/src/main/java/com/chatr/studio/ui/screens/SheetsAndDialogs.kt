@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,6 +82,7 @@ import com.chatr.studio.data.ChatMessage
 import com.chatr.studio.data.EnginePhase
 import com.chatr.studio.data.ModelCatalog
 import com.chatr.studio.data.MsgStatus
+import com.chatr.studio.engine.DuckProtocol
 import com.chatr.studio.ui.icons.ChatIcons
 import com.chatr.studio.ui.theme.ChatGptGreen
 import com.chatr.studio.ui.theme.LocalChatPalette
@@ -128,7 +131,7 @@ fun QuotaSessionSheet(
         ) {
             Text("Session & free quota", fontSize = 20.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
             Spacer(Modifier.height(4.dp))
-            Text("Anonymous guest mode · Chatr playground backend", fontSize = 13.sp, color = palette.textSecondary)
+            Text("Anonymous guest mode · Chatr playground + Duck.ai backends · silent auto route recovery", fontSize = 13.sp, color = palette.textSecondary)
 
             Spacer(Modifier.height(18.dp))
 
@@ -409,7 +412,7 @@ fun GenerationOptionsSheet(
             Spacer(Modifier.height(8.dp))
             Text("Model (free trial)", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
             Spacer(Modifier.height(10.dp))
-            ModelCatalog.options.forEach { opt ->
+            ModelCatalog.chatrOptions.forEach { opt ->
                 ModelOptionCard(
                     title = opt.title,
                     subtitle = opt.subtitle,
@@ -488,15 +491,19 @@ fun ModelPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
         ) {
             Text("Choose model", fontSize = 20.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
             Spacer(Modifier.height(6.dp))
-            Text("These two models include Chatr's anonymous free trial.", fontSize = 13.sp, color = palette.textSecondary)
+            Text("Two hidden-WebView backends — both rotate to fresh verified routes automatically when a limit is reached.", fontSize = 13.sp, color = palette.textSecondary)
             Spacer(Modifier.height(16.dp))
-            ModelCatalog.options.forEach { opt ->
+
+            Text("Duck.ai — private text chat (unlimited with auto route recovery)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            ModelCatalog.duckOptions.forEach { opt ->
                 ModelOptionCard(
                     title = opt.title,
                     subtitle = opt.subtitle,
@@ -506,11 +513,28 @@ fun ModelPickerSheet(
                         onDismiss()
                     }
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
             }
+
+            Spacer(Modifier.height(8.dp))
+            Text("Chatr — image generation (anonymous free trial)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            ModelCatalog.chatrOptions.forEach { opt ->
+                ModelOptionCard(
+                    title = opt.title,
+                    subtitle = opt.subtitle,
+                    selected = settings.model == opt.key,
+                    onClick = {
+                        onUpdate { s -> s.copy(model = opt.key) }
+                        onDismiss()
+                    }
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Need paid/coin models? Open the Live WebView from the top bar, sign into your account there if you choose, and generations will run under that signed-in session. All local chat history still stays on-device.",
+                text = "Duck.ai models reply as text in the same chat threads (history stays on-device). Need paid/coin Chatr models? Open the Live WebView from the top bar, sign into your account there if you choose, and generations will run under that signed-in session.",
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
                 color = palette.textMuted
@@ -574,6 +598,7 @@ fun MessageDetailsSheet(
                     Text("Time: $timeStr", color = palette.textSecondary, fontSize = 12.sp)
                     Text("Model: ${ModelCatalog.titleFor(message.model)} (${message.model})", color = palette.textSecondary, fontSize = 12.sp)
                     Text("Aspect ratio: ${message.aspectRatio} · Resolution: ${message.resolution} · Auto-optimize: ${message.autoOptimize}", color = palette.textSecondary, fontSize = 12.sp)
+                    if (message.attachments.isNotEmpty()) Text("Attachments: ${message.attachments.joinToString(", ") { it.name }}", color = palette.textSecondary, fontSize = 12.sp)
                     if (message.creationId > 0) Text("Creation ID: ${message.creationId}", color = palette.textSecondary, fontSize = 12.sp)
                     if (message.exitIp.isNotBlank()) Text("Generated on IP: ${message.exitIp} (${message.proxyLabel.ifBlank { "Direct" }})", color = palette.textSecondary, fontSize = 12.sp)
                     if (message.remainingAfter >= 0) Text("Quota left after this run: ${message.remainingAfter}", color = ChatGptGreen, fontSize = 12.sp)
@@ -601,6 +626,15 @@ fun MessageDetailsSheet(
                 Spacer(Modifier.height(6.dp))
                 Surface(color = palette.cardBg, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(message.sentPrompt, color = palette.textPrimary, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.padding(12.dp))
+                }
+            }
+
+            if (message.answer.isNotBlank()) {
+                Spacer(Modifier.height(14.dp))
+                Text("Duck.ai reply", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+                Spacer(Modifier.height(6.dp))
+                Surface(color = palette.cardBg, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(message.answer, color = palette.textPrimary, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.padding(12.dp))
                 }
             }
 
@@ -652,6 +686,140 @@ fun MessageDetailsSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+fun DuckToolsSheet(
+    settings: AppSettings,
+    onDismiss: () -> Unit,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    val palette = LocalChatPalette.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = palette.bg,
+        contentColor = palette.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Text("Duck.ai tools", fontSize = 20.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+            Spacer(Modifier.height(6.dp))
+            Text("Same tools as duck.ai — applied to your Duck.ai prompts.", fontSize = 13.sp, color = palette.textSecondary)
+            Spacer(Modifier.height(10.dp))
+
+            SwitchRow(
+                title = "Web Search",
+                subtitle = "Source answers from the web",
+                checked = settings.duckWebSearch,
+                onChange = { v -> onUpdate { s -> s.copy(duckWebSearch = v) } }
+            )
+            SwitchRow(
+                title = "Create Image",
+                subtitle = "Turn text into images (GPT Image)",
+                checked = settings.duckCreateImage,
+                onChange = { v -> onUpdate { s -> s.copy(duckCreateImage = v) } }
+            )
+
+            Spacer(Modifier.height(10.dp))
+            Text("Customize responses", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+            Text("Set tone, length and behavior", fontSize = 12.sp, color = palette.textMuted)
+            Spacer(Modifier.height(10.dp))
+
+            Text("Tone", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DuckProtocol.CUSTOM_TONES.forEach { tone ->
+                    DuckOptionChip(label = tone, selected = settings.duckCustomTone == tone) {
+                        onUpdate { s -> s.copy(duckCustomTone = tone) }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("Length", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DuckProtocol.CUSTOM_LENGTHS.forEach { len ->
+                    DuckOptionChip(label = len, selected = settings.duckCustomLength == len) {
+                        onUpdate { s -> s.copy(duckCustomLength = len) }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("Additional instructions", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textSecondary)
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = settings.duckCustomInstructions,
+                onValueChange = { v -> onUpdate { s -> s.copy(duckCustomInstructions = v.take(600)) } },
+                placeholder = { Text("e.g. Always end with a one-line summary", fontSize = 13.sp) },
+                textStyle = TextStyle(fontSize = 14.sp, color = palette.textPrimary),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ChatGptGreen,
+                    unfocusedBorderColor = palette.border,
+                    cursorColor = ChatGptGreen,
+                    focusedTextColor = palette.textPrimary,
+                    unfocusedTextColor = palette.textPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp, max = 140.dp)
+            )
+
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = {
+                    onUpdate { s ->
+                        s.copy(duckCustomTone = "Default", duckCustomLength = "Default", duckCustomInstructions = "")
+                    }
+                },
+                modifier = Modifier.height(42.dp),
+                shape = RoundedCornerShape(21.dp),
+                border = BorderStroke(1.dp, palette.border)
+            ) {
+                Text("Reset customization", color = palette.textPrimary, fontSize = 13.sp)
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(23.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.sendBg, contentColor = palette.sendFg)
+            ) {
+                Text("Done")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuckOptionChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val palette = LocalChatPalette.current
+    Surface(
+        color = if (selected) ChatGptGreen.copy(alpha = 0.14f) else palette.cardBg,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, if (selected) ChatGptGreen else palette.border),
+        modifier = Modifier.clickable { onClick() }
+    ) {
+        Text(
+            text = label,
+            color = if (selected) palette.textPrimary else palette.textSecondary,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        )
     }
 }
 

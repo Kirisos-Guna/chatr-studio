@@ -83,8 +83,10 @@ import com.chatr.studio.R
 import com.chatr.studio.data.ChatMessage
 import com.chatr.studio.data.ChatThread
 import com.chatr.studio.data.EnginePhase
+import com.chatr.studio.data.MessageAttachment
 import com.chatr.studio.data.ModelCatalog
 import com.chatr.studio.data.UploadSpec
+import com.chatr.studio.engine.DuckProtocol
 import com.chatr.studio.data.PromptMemory
 import com.chatr.studio.ui.icons.ChatIcons
 import com.chatr.studio.ui.theme.ChatGptGreen
@@ -125,6 +127,7 @@ fun ChatScreen(
     var showQuotaSheet by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showDuckToolsSheet by remember { mutableStateOf(false) }
     var detailsMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var renameThread by remember { mutableStateOf<ChatThread?>(null) }
     var viewerState by remember { mutableStateOf<Triple<List<String>, Int, Boolean>?>(null) }
@@ -132,11 +135,21 @@ fun ChatScreen(
     val draftImages by vm.draftImages.collectAsStateWithLifecycle()
     val draftImageError by vm.draftImageError.collectAsStateWithLifecycle()
     val preparingImages by vm.preparingImages.collectAsStateWithLifecycle()
+    val draftAttachments by vm.draftAttachments.collectAsStateWithLifecycle()
+    val attachmentError by vm.attachmentError.collectAsStateWithLifecycle()
+    val preparingAttachments by vm.preparingAttachments.collectAsStateWithLifecycle()
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(UploadSpec.MAX_REFERENCES)
     ) { uris ->
         if (uris.isNotEmpty()) vm.addImagesFromUris(uris)
+    }
+
+    // Duck.ai attachments: SAF picker for PDF documents + images (the media types the Free tier accepts).
+    val duckFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.addDuckAttachments(uris)
     }
 
     LaunchedEffect(Unit) {
@@ -150,6 +163,7 @@ fun ChatScreen(
     var showUpdateSheet by remember { mutableStateOf(false) }
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val contextForUpdater = androidx.compose.ui.platform.LocalContext.current
+    val duckSelected = ModelCatalog.isDuck(settings.model)
 
     LaunchedEffect(Unit) {
         vm.checkUpdatesSilently()
@@ -255,7 +269,7 @@ fun ChatScreen(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = when (val r = quota.remaining) {
+                            text = if (duckSelected) "Duck live" else when (val r = quota.remaining) {
                                 null -> "Ready"
                                 0 -> "Auto"
                                 else -> "$r left"
@@ -342,6 +356,13 @@ fun ChatScreen(
                                 }
                             }
 
+                            if (duckSelected && draftAttachments.isNotEmpty()) {
+                                DuckAttachmentPreviewRow(
+                                    attachments = draftAttachments,
+                                    onRemove = { id -> vm.removeDraftAttachment(id) }
+                                )
+                            }
+
                             if (preparingImages) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -350,6 +371,17 @@ fun ChatScreen(
                                     CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = ChatGptGreen)
                                     Spacer(Modifier.width(6.dp))
                                     Text("Preparing image…", color = palette.textSecondary, fontSize = 11.5.sp)
+                                }
+                            }
+
+                            if (duckSelected && preparingAttachments) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = ChatGptGreen)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Preparing attachment…", color = palette.textSecondary, fontSize = 11.5.sp)
                                 }
                             }
 
@@ -377,6 +409,30 @@ fun ChatScreen(
                                 }
                             }
 
+                            if (duckSelected && !attachmentError.isNullOrBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    Text(
+                                        text = attachmentError ?: "",
+                                        color = palette.danger,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        ChatIcons.Close,
+                                        contentDescription = "Dismiss attachment message",
+                                        tint = palette.textMuted,
+                                        modifier = Modifier.size(15.dp).clickable { vm.clearAttachmentError() }
+                                    )
+                                }
+                            }
+
                             // Chip row
                             Row(
                                 modifier = Modifier
@@ -384,61 +440,124 @@ fun ChatScreen(
                                     .padding(bottom = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                if (draftImages.isNotEmpty()) {
+                                if (duckSelected) {
                                     ComposerChip(
-                                        label = "Edit image (${draftImages.size})",
-                                        active = true,
-                                        onClick = { showOptionsSheet = true }
+                                        label = shortModelLabel(settings.model),
+                                        active = false,
+                                        onClick = { showModelSheet = true }
                                     )
-                                } else {
-                                    val lastCompletedImg = messages.lastOrNull {
-                                        it.role == "assistant" && it.status == com.chatr.studio.data.MsgStatus.COMPLETED && it.localPaths.isNotEmpty()
-                                    }?.localPaths?.firstOrNull()
-                                    val autoEditArmed = settings.memoryEnabled &&
-                                        lastCompletedImg != null &&
-                                        PromptMemory.isFollowUpEdit(composerText)
-                                    if (autoEditArmed) {
-                                        ComposerChip(
-                                            label = "Edit last image",
-                                            active = true,
-                                            icon = true,
-                                            onClick = {
+                                    ComposerChip(
+                                        label = if (draftAttachments.isEmpty()) "Add files" else "Files (${draftAttachments.size})",
+                                        active = draftAttachments.isNotEmpty(),
+                                        icon = true,
+                                        onClick = {
+                                            duckFilePicker.launch(arrayOf("application/pdf", "image/*"))
+                                        }
+                                    )
+                                    ComposerChip(
+                                        label = if (settings.duckReasoning) "Reasoning" else "Fast",
+                                        active = settings.duckReasoning,
+                                        icon = true,
+                                        onClick = {
+                                            if (DuckProtocol.supportsReasoningToggle(settings.model)) {
+                                                vm.updateSettings { it.copy(duckReasoning = !it.duckReasoning) }
+                                            } else {
                                                 scope.launch {
-                                                    snackbarHostState.showSnackbar("Will edit your latest image for consistency (turn Memory off for a new scene)")
+                                                    snackbarHostState.showSnackbar("${ModelCatalog.titleFor(settings.model)} has no Reasoning mode — always fast")
                                                 }
                                             }
+                                        }
+                                    )
+                                    val duckCustomActive = settings.duckCustomTone != "Default" ||
+                                        settings.duckCustomLength != "Default" ||
+                                        settings.duckCustomInstructions.isNotBlank()
+                                    val duckToolsActive = (if (settings.duckWebSearch) 1 else 0) +
+                                        (if (settings.duckCreateImage) 1 else 0) +
+                                        (if (duckCustomActive) 1 else 0)
+                                    ComposerChip(
+                                        label = if (duckToolsActive > 0) "Tools ($duckToolsActive)" else "Tools",
+                                        active = duckToolsActive > 0,
+                                        icon = true,
+                                        onClick = { showDuckToolsSheet = true }
+                                    )
+                                    ComposerChip(
+                                        label = "Auto limit recovery",
+                                        active = true,
+                                        icon = true,
+                                        onClick = {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Duck.ai limit reached → fresh route switches silently, reply resumes")
+                                            }
+                                        }
+                                    )
+                                } else {
+                                    if (draftImages.isNotEmpty()) {
+                                        ComposerChip(
+                                            label = "Edit image (${draftImages.size})",
+                                            active = true,
+                                            onClick = { showOptionsSheet = true }
                                         )
+                                    } else {
+                                        val lastCompletedImg = messages.lastOrNull {
+                                            it.role == "assistant" && it.status == com.chatr.studio.data.MsgStatus.COMPLETED && it.localPaths.isNotEmpty()
+                                        }?.localPaths?.firstOrNull()
+                                        val autoEditArmed = settings.memoryEnabled &&
+                                            lastCompletedImg != null &&
+                                            PromptMemory.isFollowUpEdit(composerText)
+                                        if (autoEditArmed) {
+                                            ComposerChip(
+                                                label = "Edit last image",
+                                                active = true,
+                                                icon = true,
+                                                onClick = {
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("Will edit your latest image for consistency (turn Memory off for a new scene)")
+                                                    }
+                                                }
+                                            )
+                                        }
                                     }
+                                    ComposerChip(
+                                        label = settings.aspectRatio,
+                                        active = false,
+                                        onClick = { showOptionsSheet = true }
+                                    )
+                                    ComposerChip(
+                                        label = shortModelLabel(settings.model),
+                                        active = false,
+                                        onClick = { showModelSheet = true }
+                                    )
+                                    ComposerChip(
+                                        label = if (settings.memoryEnabled) "Memory on" else "Memory off",
+                                        icon = true,
+                                        active = settings.memoryEnabled,
+                                        onClick = { vm.updateSettings { it.copy(memoryEnabled = !it.memoryEnabled) } }
+                                    )
+                                    ComposerChip(
+                                        label = if (settings.autoOptimize) "Enhance" else "Raw prompt",
+                                        active = settings.autoOptimize,
+                                        onClick = { vm.updateSettings { it.copy(autoOptimize = !it.autoOptimize) } }
+                                    )
                                 }
-                                ComposerChip(
-                                    label = settings.aspectRatio,
-                                    active = false,
-                                    onClick = { showOptionsSheet = true }
-                                )
-                                ComposerChip(
-                                    label = shortModelLabel(settings.model),
-                                    active = false,
-                                    onClick = { showModelSheet = true }
-                                )
-                                ComposerChip(
-                                    label = if (settings.memoryEnabled) "Memory on" else "Memory off",
-                                    icon = true,
-                                    active = settings.memoryEnabled,
-                                    onClick = { vm.updateSettings { it.copy(memoryEnabled = !it.memoryEnabled) } }
-                                )
-                                ComposerChip(
-                                    label = if (settings.autoOptimize) "Enhance" else "Raw prompt",
-                                    active = settings.autoOptimize,
-                                    onClick = { vm.updateSettings { it.copy(autoOptimize = !it.autoOptimize) } }
-                                )
                             }
 
                             Row(verticalAlignment = Alignment.Bottom) {
                                 IconButton(
-                                    onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                    onClick = {
+                                        if (duckSelected) {
+                                            duckFilePicker.launch(arrayOf("application/pdf", "image/*"))
+                                        } else {
+                                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        }
+                                    },
                                     modifier = Modifier.size(38.dp)
                                 ) {
-                                    Icon(ChatIcons.Plus, contentDescription = "Upload reference images", tint = palette.textPrimary, modifier = Modifier.size(22.dp))
+                                    Icon(
+                                        ChatIcons.Plus,
+                                        contentDescription = if (duckSelected) "Attach PDF document or image" else "Upload reference images",
+                                        tint = palette.textPrimary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                                 Spacer(Modifier.width(4.dp))
 
@@ -446,7 +565,7 @@ fun ChatScreen(
                                     value = composerText,
                                     onValueChange = { composerText = it },
                                     placeholder = {
-                                        Text("Describe an image…", fontSize = 15.sp)
+                                        Text(if (duckSelected) "Message Duck.ai…" else "Describe an image…", fontSize = 15.sp)
                                     },
                                     maxLines = 6,
                                     textStyle = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, color = palette.textPrimary),
@@ -468,7 +587,7 @@ fun ChatScreen(
 
                                 Spacer(Modifier.width(6.dp))
 
-                                if (composerText.isNotBlank()) {
+                                if (composerText.isNotBlank() || (duckSelected && draftAttachments.isNotEmpty())) {
                                     Box(
                                         modifier = Modifier
                                             .padding(bottom = 4.dp)
@@ -514,7 +633,8 @@ fun ChatScreen(
                     }
 
                     Text(
-                        text = "Seamless generation · Smart Memory ${if (settings.memoryEnabled) "on" else "off"}",
+                        text = if (duckSelected) "Duck.ai private chat · automatic limit recovery · context kept"
+                        else "Seamless generation · Smart Memory ${if (settings.memoryEnabled) "on" else "off"}",
                         color = palette.textMuted,
                         fontSize = 10.5.sp,
                         textAlign = TextAlign.Center,
@@ -533,6 +653,7 @@ fun ChatScreen(
             ) {
                 if (messages.isEmpty()) {
                     EmptyChatState(
+                        duck = duckSelected,
                         onPickPrompt = { composerText = it }
                     )
                 } else {
@@ -610,6 +731,14 @@ fun ChatScreen(
         )
     }
 
+    if (showDuckToolsSheet) {
+        DuckToolsSheet(
+            settings = settings,
+            onDismiss = { showDuckToolsSheet = false },
+            onUpdate = { transform -> vm.updateSettings(transform) }
+        )
+    }
+
     detailsMessage?.let { m ->
         MessageDetailsSheet(
             message = m,
@@ -671,6 +800,95 @@ fun ChatScreen(
 }
 
 @Composable
+private fun DuckAttachmentPreviewRow(attachments: List<MessageAttachment>, onRemove: (String) -> Unit) {
+    val palette = LocalChatPalette.current
+    Row(
+        modifier = Modifier
+            .horizontalScroll(rememberScrollState())
+            .padding(bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        attachments.forEach { att ->
+            if (att.isImage) {
+                Box(
+                    modifier = Modifier
+                        .size(78.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                ) {
+                    AsyncImage(
+                        model = File(att.localPath),
+                        contentDescription = "Attached image ${att.name}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(3.dp)
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xCC000000))
+                            .clickable { onRemove(att.id) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(ChatIcons.Close, contentDescription = "Remove attached image", tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
+                }
+            } else {
+                Surface(
+                    color = palette.composerBg,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .height(78.dp)
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        Icon(ChatIcons.Doc, contentDescription = null, tint = ChatGptGreen, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.width(136.dp)) {
+                            Text(
+                                text = att.name,
+                                color = palette.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "${formatAttachmentSize(att.sizeBytes)} · PDF",
+                                color = palette.textMuted,
+                                fontSize = 10.5.sp
+                            )
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(palette.surface)
+                                .clickable { onRemove(att.id) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(ChatIcons.Close, contentDescription = "Remove attached document", tint = palette.textSecondary, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatAttachmentSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
+    bytes >= 1024L -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+@Composable
 private fun ComposerChip(label: String, active: Boolean, onClick: () -> Unit, icon: Boolean = false) {
     val palette = LocalChatPalette.current
     Surface(
@@ -693,7 +911,7 @@ private fun ComposerChip(label: String, active: Boolean, onClick: () -> Unit, ic
 }
 
 @Composable
-private fun EmptyChatState(onPickPrompt: (String) -> Unit) {
+private fun EmptyChatState(duck: Boolean, onPickPrompt: (String) -> Unit) {
     val palette = LocalChatPalette.current
     Column(
         modifier = Modifier
@@ -712,14 +930,15 @@ private fun EmptyChatState(onPickPrompt: (String) -> Unit) {
         )
         Spacer(Modifier.height(18.dp))
         Text(
-            text = "What should we create?",
+            text = if (duck) "What's on your mind?" else "What should we create?",
             color = palette.textPrimary,
             fontSize = 25.sp,
             fontWeight = FontWeight.Medium
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "ChatGPT-style interface · Qwen Uncensored backend on Chatr · Automatic quota refresh",
+            text = if (duck) "Duck.ai private chat · GPT-6, Claude, Mistral · limits rotate silently"
+            else "ChatGPT-style interface · Qwen Uncensored backend on Chatr · Automatic quota refresh",
             color = palette.textMuted,
             fontSize = 12.5.sp,
             textAlign = TextAlign.Center,
@@ -728,7 +947,12 @@ private fun EmptyChatState(onPickPrompt: (String) -> Unit) {
         )
         Spacer(Modifier.height(28.dp))
 
-        val suggestions = listOf(
+        val suggestions = if (duck) listOf(
+            Triple("Explain", "Why is the sky blue?", "Explain in simple terms why the sky is blue."),
+            Triple("Write code", "Kotlin Flow example", "Write a short Kotlin example of a Flow that emits a value every second."),
+            Triple("Brainstorm", "Coffee shop names", "Brainstorm 10 creative names for a small coffee shop."),
+            Triple("Summary", "How HTTPS works", "Explain how HTTPS works in one short paragraph.")
+        ) else listOf(
             Triple("Cinematic portrait", "Neon-lit Tokyo alley at night, 35mm film", "Cinematic portrait of a mysterious traveler in a neon-lit Tokyo alley at night, rain reflections, 35mm film photography, shallow depth of field"),
             Triple("Fantasy world", "Floating islands above clouds at golden hour", "Epic fantasy landscape of floating islands with waterfalls above a sea of clouds at golden hour, ultra detailed matte painting"),
             Triple("Anime illustration", "Cozy rainy evening cafe in Kyoto", "Beautiful anime illustration of a cozy Kyoto street cafe in light rain at dusk, warm lantern glow, detailed background art"),
@@ -761,7 +985,8 @@ private fun EmptyChatState(onPickPrompt: (String) -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "Suggestions load into the prompt box — a free credit is only used when you press ↑.",
+            text = if (duck) "Suggestions load into the prompt box — Duck.ai quota is managed automatically."
+            else "Suggestions load into the prompt box — a free credit is only used when you press ↑.",
             color = palette.textMuted,
             fontSize = 11.sp,
             textAlign = TextAlign.Center

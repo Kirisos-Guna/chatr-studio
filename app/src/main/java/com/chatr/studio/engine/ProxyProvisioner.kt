@@ -25,7 +25,11 @@ import kotlin.random.Random
 class ProxyProvisioner(
     private val baseHttp: OkHttpClient,
     private val ledger: ProxyLedger,
-    private val installIdProvider: () -> String
+    private val installIdProvider: () -> String,
+    /** Provider-specific quota oracle. Defaults to Chatr's signed creations endpoint; Duck.ai passes probeDuckQuota. */
+    private val quotaProbe: suspend (OkHttpClient, ProxyNode, Long) -> ProxyManager.ProxyQuotaProbe = { c, p, t ->
+        ProxyManager.probeChatrQuota(c, p, t)
+    }
 ) {
     companion object {
         private const val TAG = "ProxyProvisioner"
@@ -249,7 +253,7 @@ class ProxyProvisioner(
                                     if (i == -1) break
                                     val node = batch[i]
                                     val addr = node.displayAddress
-                                    val probe = ProxyManager.probeChatrQuota(baseHttp, node, timeoutMs = 3800)
+                                    val probe = quotaProbe(baseHttp, node, 3800)
                                     if (probe.ok && probe.remaining != null) {
                                         ledger.record(addr, probe.remaining, probe.resetAt)
                                     }

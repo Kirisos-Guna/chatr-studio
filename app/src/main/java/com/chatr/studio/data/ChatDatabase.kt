@@ -148,6 +148,9 @@ class ChatRepository(context: Context) {
         put("proxy_label", m.proxyLabel)
         put("gen_mode", m.genMode)
         put("ref_images", m.refImages.toJsonArrayString())
+        put("answer", m.answer)
+        put("reasoning", m.reasoning)
+        put("attachments", m.attachments.toAttachmentsJsonString())
         put("created_at", m.createdAt)
         put("updated_at", m.updatedAt)
     }
@@ -178,7 +181,7 @@ class ChatRepository(context: Context) {
             """SELECT id, thread_id, role, text, sent_prompt, model, aspect_ratio, resolution,
                auto_optimize, status, status_detail, memory_merged, creation_id, server_project_id,
                request_token, remote_urls, local_paths, remaining_after, exit_ip, proxy_label,
-               created_at, updated_at, gen_mode, ref_images FROM messages ORDER BY created_at ASC""",
+               created_at, updated_at, gen_mode, ref_images, answer, attachments, reasoning FROM messages ORDER BY created_at ASC""",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -209,7 +212,10 @@ class ChatRepository(context: Context) {
                         createdAt = c.getLong(20),
                         updatedAt = c.getLong(21),
                         genMode = c.getString(22) ?: "txt2img",
-                        refImages = (c.getString(23) ?: "[]").parseStringList()
+                        refImages = (c.getString(23) ?: "[]").parseStringList(),
+                        answer = c.getString(24) ?: "",
+                        attachments = (c.getString(25) ?: "[]").parseAttachments(),
+                        reasoning = c.getString(26) ?: ""
                     )
                 )
             }
@@ -218,7 +224,7 @@ class ChatRepository(context: Context) {
     }
 
     private class DbHelper(context: Context) : SQLiteOpenHelper(
-        context, "chatr_studio.db", null, 2
+        context, "chatr_studio.db", null, 5
     ) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
@@ -258,6 +264,9 @@ class ChatRepository(context: Context) {
                     proxy_label TEXT NOT NULL DEFAULT '',
                     gen_mode TEXT NOT NULL DEFAULT 'txt2img',
                     ref_images TEXT NOT NULL DEFAULT '[]',
+                    answer TEXT NOT NULL DEFAULT '',
+                    attachments TEXT NOT NULL DEFAULT '[]',
+                    reasoning TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
                     FOREIGN KEY(thread_id) REFERENCES threads(id) ON DELETE CASCADE
@@ -270,6 +279,15 @@ class ChatRepository(context: Context) {
             if (oldVersion < 2) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN gen_mode TEXT NOT NULL DEFAULT 'txt2img'")
                 db.execSQL("ALTER TABLE messages ADD COLUMN ref_images TEXT NOT NULL DEFAULT '[]'")
+            }
+            if (oldVersion < 3) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN answer TEXT NOT NULL DEFAULT ''")
+            }
+            if (oldVersion < 4) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+            }
+            if (oldVersion < 5) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
             }
         }
     }
